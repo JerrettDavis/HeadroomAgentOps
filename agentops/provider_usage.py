@@ -290,12 +290,16 @@ def codex_command():
     arch = 'arm64' if platform.machine().lower() in ('arm64', 'aarch64') else 'x64'
     triple = 'aarch64' if arch == 'arm64' else 'x86_64'
     for root in roots:
-        package = root / 'node_modules/@openai/codex'
-        binary = package / f'node_modules/@openai/codex-win32-{arch}/vendor/{triple}-pc-windows-msvc/bin/codex.exe'
-        if binary.is_file():
-            return [str(binary), 'app-server', '--listen', 'stdio://']
-        if node and (package / 'bin/codex.js').is_file():
-            return [node, str(package / 'bin/codex.js'), 'app-server', '--listen', 'stdio://']
+        packages = [root / 'node_modules/@openai/codex']
+        if root.name.lower() == '.bin':
+            # Local npm shims live inside node_modules/.bin, alongside @openai.
+            packages.insert(0, root.parent / '@openai/codex')
+        for package in packages:
+            binary = package / f'node_modules/@openai/codex-win32-{arch}/vendor/{triple}-pc-windows-msvc/bin/codex.exe'
+            if binary.is_file():
+                return [str(binary), 'app-server', '--listen', 'stdio://']
+            if node and (package / 'bin/codex.js').is_file():
+                return [node, str(package / 'bin/codex.js'), 'app-server', '--listen', 'stdio://']
     raise ValueError('Install the Codex CLI to read subscription allowance')
 
 

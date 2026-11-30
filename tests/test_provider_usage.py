@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -7,10 +8,24 @@ from unittest.mock import patch
 
 from agentops.provider_usage import (codex_rpc, parse_codex, parse_claude, parse_copilot,
                                     parse_devin, apply_token_budget, read_usage,
-                                    authentication_fingerprint, staged_fingerprint)
+                                    authentication_fingerprint, staged_fingerprint, codex_command)
 
 
 class ProviderUsageTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'nt', 'Windows npm shim discovery')
+    def test_codex_cli_is_found_beside_local_npm_bin_shim(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            node = root / 'fleet' / 'node' / 'node.exe'
+            shim = root / 'fleet' / 'cli' / 'node_modules' / '.bin' / 'codex.cmd'
+            entry = shim.parent.parent / '@openai' / 'codex' / 'bin' / 'codex.js'
+            for path in (node, shim, entry):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('fixture')
+            paths = {'node': str(node), 'codex': str(shim), 'codex.exe': None}
+            with patch('agentops.provider_usage.shutil.which', side_effect=paths.get):
+                self.assertEqual(codex_command(), [str(node), str(entry), 'app-server', '--listen', 'stdio://'])
+
     def test_codex_quota_response_must_belong_to_the_staged_subscription_account(self):
         with tempfile.TemporaryDirectory() as directory:
             (Path(directory) / 'auth.json').write_text(json.dumps({
