@@ -15,7 +15,7 @@ class ProviderUsageTests(unittest.TestCase):
     @unittest.skipUnless(os.name == 'nt', 'Windows npm shim discovery')
     def test_codex_cli_is_found_beside_local_npm_bin_shim(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             node = root / 'fleet' / 'node' / 'node.exe'
             shim = root / 'fleet' / 'cli' / 'node_modules' / '.bin' / 'codex.cmd'
             entry = shim.parent.parent / '@openai' / 'codex' / 'bin' / 'codex.js'
