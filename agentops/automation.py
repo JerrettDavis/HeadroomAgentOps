@@ -284,18 +284,24 @@ class AutoReview:
                     analyses = [j for j in exact if not run_info(j).get('stopped')
                                 and j.get('state') not in ('queued', 'running', 'failed', 'cancelled', 'interrupted')
                                 and (j.get('result') or {}).get('outcome') in
-                                    ('ready', 'awaiting_ci', 'reviewed', 'needs_followup')]
+                                    ('ready', 'awaiting_ci', 'reviewed', 'held', 'needs_followup')]
                     source = max(analyses, key=lambda j: (j.get('created', 0), j.get('id', ''))) if analyses else None
+                    repair_followup = bool(source and required and
+                        pr['author'].lower() in ('dependabot', 'dependabot[bot]', 'app/dependabot') and
+                        source.get('main_sha') != snapshot['main_sha'] and
+                        (source.get('result') or {}).get('outcome') in ('held', 'needs_followup'))
                     if (source
                             and ((source.get('result') or {}).get('publication') or {}).get('decision') != 'APPROVE'
-                            and any(a.get('kind') == 'review' and a.get('event') == 'APPROVE'
-                                    for a in (source.get('result') or {}).get('actions', []))):
+                            and (repair_followup or any(a.get('kind') == 'review' and a.get('event') == 'APPROVE'
+                                    for a in (source.get('result') or {}).get('actions', [])))):
                         main_changed = source.get('main_sha') != snapshot['main_sha']
                         if main_changed and settings['updated_prs']:
                             target_review_required = True
                             event = 'updated_prs'
                             current[key]['pending'] = event
-                        reasons = (['Source review proposed approval, but main changed; '
+                        reasons = (['Dependabot preparation was held against an earlier main; '
+                                    'repair and qualification require a current-target review.'] if repair_followup else
+                                   ['Source review proposed approval, but main changed; '
                                     'current-target qualification is required before publication.'] if main_changed
                                    else (source['result'].get('qualification_limits') or
                                          ['Saved approval requires publication qualification.']))

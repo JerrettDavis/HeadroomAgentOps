@@ -446,6 +446,43 @@ class AutomationTests(unittest.TestCase):
             self.assertEqual(hold['source_job'], 'review')
             self.assertIn('main changed', hold['reasons'][0])
 
+    def test_old_main_dependabot_repair_hold_gets_current_target_review(self):
+        with tempfile.TemporaryDirectory() as directory:
+            auto, launcher = self.setup_auto(directory)
+            auto.configure({'new_prs': True, 'updated_prs': True})
+            snapshot = self.snapshot((2, 'a', False, 'dependabot[bot]'))
+            snapshot['prs'][0]['review_decision'] = 'REVIEW_REQUIRED'
+            launcher.github.snapshot.return_value = snapshot
+            launcher.ledger.jobs.return_value = [{'id': 'repair', 'repo': 'o/r', 'number': 2,
+                'head_sha': 'a', 'main_sha': 'old-main', 'state': 'needs_followup', 'run_id': 'old',
+                'result': {'outcome': 'held', 'qualification_limits': ['Repair execution was held'],
+                           'actions': [{'kind': 'review', 'event': 'COMMENT'}]}}]
+            launcher.ledger.get_run.return_value = {'stopped': False, 'config': {'publish': True}}
+            auto.material_update = Mock(return_value={'material': False, 'reason': 'unchanged_reviewed_head',
+                                                     'source_job': 'repair'})
+            auto.tick()
+            launcher.launch.assert_called_once()
+            auto.material_update.assert_not_called()
+            self.assertEqual(auto.status()['attention'][0]['state'], 'target_qualification_required')
+
+    def test_same_main_dependabot_repair_hold_does_not_repeat_sessions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            auto, launcher = self.setup_auto(directory)
+            auto.configure({'new_prs': True, 'updated_prs': True})
+            snapshot = self.snapshot((2, 'a', False, 'dependabot[bot]'))
+            snapshot['prs'][0]['review_decision'] = 'REVIEW_REQUIRED'
+            launcher.github.snapshot.return_value = snapshot
+            launcher.ledger.jobs.return_value = [{'id': 'repair', 'repo': 'o/r', 'number': 2,
+                'head_sha': 'a', 'main_sha': 'm' * 40, 'state': 'needs_followup', 'run_id': 'current',
+                'result': {'outcome': 'held', 'require_decision': True,
+                           'qualification_limits': ['Repair execution was held'],
+                           'actions': [{'kind': 'review', 'event': 'COMMENT'}]}}]
+            launcher.ledger.get_run.return_value = {'stopped': False, 'config': {'publish': True}}
+            auto.tick()
+            auto.tick()
+            launcher.launch.assert_not_called()
+            self.assertEqual(auto.status()['attention'][0]['reasons'], ['Repair execution was held'])
+
     def test_new_current_main_analysis_supersedes_old_approval_hold(self):
         with tempfile.TemporaryDirectory() as directory:
             auto, launcher = self.setup_auto(directory)

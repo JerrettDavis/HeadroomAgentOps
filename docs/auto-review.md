@@ -62,6 +62,9 @@ refresh. New discussion, notices, or terminal CI failures can queue a follow-up;
 unchanged blockers do not repeatedly launch agents. Reusing source analysis for
 a required or requested review keeps a `review_followup_required` attention item
 with the saved qualification reasons. Source reuse alone never completes the review.
+Held Dependabot preparation is requalified when main changes, even when the prior
+worker proposed only a comment. Existing same-revision attempts still prevent an
+unlimited sequence of repair sessions, and repair/publication gates still apply.
 
 Failed workers retry with an increasing delay, starting at five minutes and
 capped at one hour for the same head/main. Successful or active work takes
