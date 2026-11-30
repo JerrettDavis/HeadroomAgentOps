@@ -49,6 +49,11 @@ class FakeGitHub:
     def pull(self, number):
         return self.current
 
+    def review_threads(self, number, expected_head=None):
+        if expected_head is not None and self.current['head_sha'] != expected_head:
+            raise ValueError('PR changed during thread collection')
+        return self.current.get('threads', [])
+
     def authenticated_user(self):
         return {'login': 'maintainer', 'id': 100}
 
@@ -70,6 +75,45 @@ class FakeGitHub:
 
 
 class PolicyTests(unittest.TestCase):
+    def test_unresolved_devin_threads_block_even_with_full_coverage_and_no_findings(self):
+        for author in ('devin-ai-integration', 'devin-ai-integration[bot]', 'app/devin-ai-integration'):
+            for outdated in (False, True):
+                with self.subTest(author=author, outdated=outdated):
+                    current = pr()
+                    current['threads'] = [{'id': 'devin-thread', 'isResolved': False,
+                        'isOutdated': outdated, 'comments': [{'id': 'comment', 'author': {'login': author}}]}]
+                    reviewed = result()
+                    reviewed['coverage']['threads'] = ['devin-thread']
+                    reviewed['thread_resolutions'] = [{'thread_id': 'devin-thread', 'reason': 'fixed'}]
+                    self.assertIn('Unresolved Devin review thread: devin-thread',
+                                  gate(current, current, MAIN, MAIN, reviewed, []))
+
+    def test_resolved_devin_thread_and_unresolved_human_thread_do_not_create_devin_hold(self):
+        current = pr()
+        current['threads'] = [
+            {'id': 'resolved', 'isResolved': True, 'comments': [
+                {'id': 'node', 'databaseId': 42, 'author': {'login': 'devin-ai-integration'}}]},
+            {'id': 'human', 'isResolved': False, 'comments': [
+                {'id': 'other', 'author': {'login': 'contributor'}}]}]
+        current['review_comments'] = [{'id': 42, 'user': {'login': 'devin-ai-integration[bot]'}}]
+        reviewed = result()
+        reviewed['coverage']['threads'] = ['resolved', 'human']
+        self.assertEqual(gate(current, current, MAIN, MAIN, reviewed, []), [])
+
+    def test_devin_reply_in_unresolved_human_thread_blocks(self):
+        current = pr()
+        current['threads'] = [{'id': 'mixed', 'isResolved': False, 'comments': [
+            {'author': {'login': 'contributor'}}, {'author': 'devin-ai-integration'}]}]
+        reviewed = result()
+        reviewed['coverage']['threads'] = ['mixed']
+        self.assertIn('Unresolved Devin review thread: mixed', gate(current, current, MAIN, MAIN, reviewed, []))
+
+    def test_devin_inline_comment_without_resolution_metadata_blocks(self):
+        current = pr()
+        current['review_comments'] = [{'id': 43, 'user': {'login': 'devin-ai-integration[bot]'}}]
+        self.assertIn('Devin review comment resolution is unverified: 43',
+                      gate(current, current, MAIN, MAIN, result(), []))
+
     def test_new_green_ci_can_be_refreshed_mechanically_without_relabeling_discussion(self):
         old = {**pr(), 'checks_hash': 'old-checks'}
         current = pr()
@@ -133,6 +177,64 @@ class PolicyTests(unittest.TestCase):
 
 
 class PublisherTests(unittest.TestCase):
+    def test_unverified_final_thread_fetch_cannot_approve(self):
+        def unavailable(*args, **kwargs):
+            raise RuntimeError('Thread API unavailable')
+        self.gh.review_threads = unavailable
+        review = {**result(), 'actions': [{'kind': 'review', 'event': 'APPROVE', 'body': 'Qualified.'}]}
+        response = self.publisher.publish(self.job, pr(), review)
+        self.assertEqual(self.gh.posts, [])
+        self.assertIn('Current review thread resolution could not be verified', response['held'][0]['reasons'])
+
+    def test_unresolved_devin_thread_does_not_prevent_screened_fix_validation(self):
+        current = {**pr(), 'threads': [{'id': 'devin-thread', 'isResolved': False,
+                   'comments': [{'author': {'login': 'devin-ai-integration'}}]}]}
+        self.gh.current = current
+        calls = []
+        publisher = Publisher(self.gh, self.ledger, ci_handler=lambda *args: calls.append(args) or {'accepted': True})
+        response = publisher.publish(self.job, current, {**result(),
+            'actions': [{'kind': 'ci', 'workflow_id': 1, 'event': 'RERUN'}]})
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(response['held'], [])
+
+    def test_thread_reopened_after_full_details_is_checked_at_write_boundary(self):
+        current = {**pr(), 'threads': [{'id': 'devin-thread', 'isResolved': True,
+                   'comments': [{'author': {'login': 'devin-ai-integration'}}]}]}
+        self.gh.current = current
+        self.gh.review_threads = lambda number, expected_head=None: [
+            {**current['threads'][0], 'isResolved': False}]
+        review = {**result(), 'coverage': {'files': ['headroom/a.py'], 'threads': ['devin-thread']},
+                  'actions': [{'kind': 'review', 'event': 'APPROVE', 'body': 'Qualified.'}]}
+        response = self.publisher.publish(self.job, current, review)
+        self.assertEqual(self.gh.posts, [])
+        self.assertIn('Unresolved Devin review thread: devin-thread', response['held'][0]['reasons'])
+
+    def test_prepared_resolved_thread_is_refetched_before_approval(self):
+        prepared = {**pr(), 'updated_at': 'unchanged', 'threads': [
+            {'id': 'devin-thread', 'isResolved': True,
+             'comments': [{'author': {'login': 'devin-ai-integration'}}]}]}
+        self.gh.current = {**prepared, 'threads': [
+            {**prepared['threads'][0], 'isResolved': False}]}
+        request = self.gh.request
+        self.gh.request = lambda method, endpoint, payload=None: (
+            {'head': {'sha': HEAD}, 'updated_at': 'unchanged'} if method == 'GET'
+            else request(method, endpoint, payload))
+        review = {**result(), 'coverage': {'files': ['headroom/a.py'], 'threads': ['devin-thread']},
+                  'actions': [{'kind': 'review', 'event': 'APPROVE', 'body': 'Qualified.'}]}
+        response = self.publisher.publish(self.job, prepared, review, current=prepared)
+        self.assertEqual(self.gh.posts, [])
+        self.assertIn('Unresolved Devin review thread: devin-thread', response['held'][0]['reasons'])
+
+    def test_fresh_review_can_approve_after_github_thread_is_resolved(self):
+        current = {**pr(), 'threads': [{'id': 'devin-thread', 'isResolved': True,
+                   'comments': [{'author': {'login': 'devin-ai-integration'}}]}]}
+        self.gh.current = current
+        review = {**result(), 'coverage': {'files': ['headroom/a.py'], 'threads': ['devin-thread']},
+                  'actions': [{'kind': 'review', 'event': 'APPROVE', 'body': 'Verified fixed and resolved.'}]}
+        response = self.publisher.publish(self.job, current, review)
+        self.assertEqual(response.get('decision'), 'APPROVE')
+        self.assertEqual(len(self.gh.posts), 1)
+
     def test_concurrent_publisher_waits_for_owner_instead_of_failing_review(self):
         started, acquired = threading.Event(), threading.Event()
         errors = []

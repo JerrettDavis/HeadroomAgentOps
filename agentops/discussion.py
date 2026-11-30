@@ -3,6 +3,34 @@
 from .model import digest
 
 
+def devin_review_holds(pr):
+    """GitHub resolution state, not worker findings, controls Devin approval holds."""
+    def is_devin(comment):
+        author = comment.get('author') or comment.get('user') or {}
+        login = author.get('login', '') if isinstance(author, dict) else author
+        return str(login).strip().lower().removeprefix('app/').removesuffix('[bot]') in (
+            'devin-ai-integration', 'devin-ai')
+
+    def identities(comment):
+        return {str(comment[key]) for key in ('id', 'databaseId') if comment.get(key) is not None}
+
+    inline = [comment for comment in pr.get('review_comments', []) if is_devin(comment)]
+    devin_ids = set().union(*(identities(comment) for comment in inline)) if inline else set()
+    represented = set()
+    reasons = []
+    for thread in pr.get('threads', []):
+        comments = thread.get('comments', [])
+        ids = set().union(*(identities(comment) for comment in comments)) if comments else set()
+        represented.update(ids)
+        if thread.get('isResolved') is not True and (
+                any(is_devin(comment) for comment in comments) or ids & devin_ids):
+            reasons.append('Unresolved Devin review thread: ' + str(thread.get('id', 'unknown')))
+    for comment in inline:
+        if not identities(comment) & represented:
+            reasons.append('Devin review comment resolution is unverified: ' + str(comment.get('id', 'unknown')))
+    return reasons
+
+
 def fingerprint(pr, omitted=()):
     known = {(entry['kind'], entry['id']): entry for entry in omitted}
     def actor(item):

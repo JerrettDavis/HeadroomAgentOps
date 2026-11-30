@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .policy import gate, revision_gate
 from .redaction import redact
-from .discussion import fingerprint
+from .discussion import fingerprint, devin_review_holds
 from .model import digest
 from .github import RejectedWrite, read_pull
 from .disposition import determination, has_determination
@@ -152,15 +152,18 @@ class Publisher:
                 report['sent'].append(recorded['receipt'])
                 remember(action, identity, recorded['receipt'])
                 continue
-            current = prepared_current or read_pull(self.github,job['number'])
-            if prepared_current is not None:
+            approving = action['kind'] == 'review' and action.get('event') == 'APPROVE'
+            # Resolving/reopening a review thread need not change the REST PR timestamp.
+            # Approval always consumes newly collected discussion and resolution state.
+            current = read_pull(self.github,job['number']) if approving else prepared_current or read_pull(self.github,job['number'])
+            if prepared_current is not None and not approving:
                 # Prepared details are collected immediately by the mechanical settler.
                 # Recheck the mutable PR before consuming them for one write.
                 raw = self.github.request('GET', f'repos/{job["repo"]}/pulls/{job["number"]}')
                 if (raw['head']['sha'] != current['head_sha'] or
                         raw['updated_at'] != current['updated_at']):
                     current = read_pull(self.github,job['number'])
-                prepared_current = None
+            prepared_current = None
             raw_current = current
             checked_original = original
             if original.get('discussion_hash_version') == current.get('discussion_hash_version') == 2:
@@ -232,6 +235,18 @@ class Publisher:
                     reasons.append('Candidate publisher is not configured')
                 if kind == 'ci' and not self.ci_handler:
                     reasons.append('Screened CI publisher is not configured')
+            if approving and not reasons:
+                try:
+                    # Full detail collection can be slow. Recheck threads at the write
+                    # boundary, after CI/source and all other remote qualification reads.
+                    threads = self.github.review_threads(job['number'], expected_head=job['head_sha'])
+                    thread_reasons = devin_review_holds({**current, 'threads': threads})
+                except (ValueError, RuntimeError, KeyError, TypeError, AttributeError, OSError):
+                    reasons.append('Current review thread resolution could not be verified')
+                else:
+                    reasons.extend(thread_reasons)
+                    if threads != current.get('threads', []):
+                        reasons.append('Review threads changed before approval')
             if reasons:
                 receipt = {'action': identity, 'reasons': list(dict.fromkeys(reasons))}
                 self.ledger.action_state(identity, 'held', receipt)

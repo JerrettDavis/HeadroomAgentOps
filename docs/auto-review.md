@@ -3,7 +3,8 @@
 Start the dashboard with `python -m agentops panel` and open **Automatic reviews**
 from the header icon:
 
-- **Review new PRs automatically** schedules newly observed PRs and unreviewed required-review backlog.
+- **Review new PRs automatically** schedules newly observed PRs and unreviewed required-review backlog,
+  including explicit review requests when GitHub has not marked the PR approved.
 - **Review updated PRs automatically** checks the PR contribution when its head commit changes.
   With verified prior analysis, unchanged contributions (including main updates
   and mechanical conflict resolutions) and dependency-only updates skip agent work.
@@ -56,6 +57,22 @@ are shown as unresolved holds rather than rerun in an unlimited model loop.
 Existing manual review and requalification controls remain available for resolving
 these holds. A new head or main permits a fresh required-review attempt.
 
+Saved worker outcomes of `held` and `needs_followup` remain eligible for evidence
+refresh. New discussion, notices, or terminal CI failures can queue a follow-up;
+unchanged blockers do not repeatedly launch agents. Reusing source analysis for
+a required or requested review keeps a `review_followup_required` attention item
+with the saved qualification reasons. Source reuse alone never completes the review.
+Held Dependabot preparation is requalified when main changes, even when the prior
+worker proposed only a comment. Existing same-revision attempts still prevent an
+unlimited sequence of repair sessions, and repair/publication gates still apply.
+
+Approval is blocked while any Devin review thread remains unresolved, including
+outdated threads. Thread coverage or a worker's claim that a finding is fixed or
+erroneous does not waive the hold. Resolve a thread on GitHub only after verifying
+the fix or error with concrete evidence, then requalify the review. The publisher
+fetches current discussion and resolution state immediately before approval;
+Devin inline comments without verified thread-resolution metadata also block it.
+
 Failed workers retry with an increasing delay, starting at five minutes and
 capped at one hour for the same head/main. Successful or active work takes
 precedence over old failures. Other PRs and new revisions remain eligible.
@@ -68,6 +85,10 @@ update time and main; materially changed contributions are queued normally.
 An already-analysed identical head in the same source repository and target
 branch reuses source analysis without fetching full PR discussion again. This
 scheduling shortcut never reuses approval or target/main qualification.
+Verified unchanged-head receipts can be rebound after a main-only update without
+reloading unchanged issue/review history. The inventory identity and latest
+analysis must still match, and a fresh thread check must confirm unchanged thread
+state. Pending approvals and changed or newer evidence require requalification.
 
 The ALL dashboard view includes historical PRs and closed PRs. Its historical
 outcome fraction is not live review coverage. Queued jobs from stopped sessions
