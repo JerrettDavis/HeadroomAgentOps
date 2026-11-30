@@ -287,9 +287,18 @@ def codex_command():
     node = shutil.which('node')
     shim = shutil.which('codex')
     roots = [Path(p).resolve().parent for p in (node, shim) if p]
+    # A broker shim and the selected Node runtime can both live away from the
+    # official package. Check the remaining explicit PATH install roots too.
+    roots.extend(Path(p.strip('"')) for p in os.environ.get('PATH', '').split(os.pathsep)
+                 if p and Path(p.strip('"')).is_absolute())
     arch = 'arm64' if platform.machine().lower() in ('arm64', 'aarch64') else 'x64'
     triple = 'aarch64' if arch == 'arm64' else 'x86_64'
+    seen = set()
     for root in roots:
+        identity = os.path.normcase(str(root))
+        if identity in seen:
+            continue
+        seen.add(identity)
         packages = [root / 'node_modules/@openai/codex']
         if root.name.lower() == '.bin':
             # Local npm shims live inside node_modules/.bin, alongside @openai.
