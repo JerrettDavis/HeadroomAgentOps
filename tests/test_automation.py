@@ -11,6 +11,60 @@ from agentops.evidence import Evidence
 
 
 class AutomationTests(unittest.TestCase):
+    def cached_unchanged_head(self, directory, approval=False):
+        from agentops.model import digest
+        auto, launcher = self.setup_auto(directory)
+        evidence = Evidence(Path(directory) / 'evidence')
+        previous = {'number': 2, 'head_sha': 'a', 'base_ref': 'main', 'base_sha': 'base',
+                    'head_repo': 'o/r', 'updated_at': 'old', 'files': [], 'comments': []}
+        body = 'Saved review; qualification remains held.'
+        current = {**previous, 'updated_at': 'new', 'comments': [{'id': 1, 'body': body}]}
+        proof = {'number': 2, 'head_sha': 'a', 'reviewed_pr_evidence': evidence.put(previous),
+                 'own_discussion_entries': [{'kind': 'comment', 'id': 1, 'body_hash': digest(body)}],
+                 'actions': [{'kind': 'review', 'event': 'APPROVE' if approval else 'COMMENT'}]}
+        prior = [{'id': 'source', 'created': 1, 'state': 'needs_followup', 'head_sha': 'a',
+                  'main_sha': 'old-main', 'result': {**proof, 'evidence_record': evidence.put(proof)}}]
+        launcher.github.pull.return_value = current
+        launcher.github.review_threads.return_value = []
+        self.assertFalse(auto.material_update(current, prior, 'old-main')['material'])
+        return auto, launcher, evidence, current, prior
+
+    def test_source_receipt_is_rebound_without_discussion_fetch_after_main_only_update(self):
+        with tempfile.TemporaryDirectory() as directory:
+            auto, launcher, evidence, current, prior = self.cached_unchanged_head(directory)
+            decision = auto.material_update(current, prior, 'new-main')
+            self.assertFalse(decision['material'])
+            self.assertEqual(decision['main_sha'], 'new-main')
+            self.assertEqual(evidence.get(decision['current_inventory']['sha256']), current)
+            self.assertEqual(auto.data['review_notes']['2']['main_sha'], 'new-main')
+            launcher.github.pull.assert_called_once_with(2, discussion_only=True)
+
+    def test_main_only_source_receipt_cannot_hide_unpublished_approval_without_proof_main(self):
+        with tempfile.TemporaryDirectory() as directory:
+            auto, launcher, evidence, current, prior = self.cached_unchanged_head(directory, approval=True)
+            decision = auto.material_update(current, prior, 'new-main')
+            self.assertTrue(decision['material'])
+            self.assertEqual(decision['reason'], 'unpublished_approval_requires_qualification')
+
+    def test_main_only_source_receipt_cannot_hide_newer_local_analysis(self):
+        with tempfile.TemporaryDirectory() as directory:
+            auto, launcher, evidence, current, prior = self.cached_unchanged_head(directory)
+            proof = {key: value for key, value in prior[0]['result'].items() if key != 'evidence_record'}
+            proof['findings'] = [{'severity': 'important', 'description': 'New local evidence'}]
+            prior.append({**prior[0], 'id': 'newer', 'created': 2,
+                          'result': {**proof, 'evidence_record': evidence.put(proof)}})
+            decision = auto.material_update(current, prior, 'new-main')
+            self.assertEqual(decision['source_job'], 'newer')
+
+    def test_main_only_source_receipt_cannot_hide_changed_thread_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            auto, launcher, evidence, current, prior = self.cached_unchanged_head(directory)
+            launcher.github.review_threads.return_value = [{'id': 'new-devin-thread', 'isResolved': False,
+                'comments': [{'author': {'login': 'devin-ai-integration'}}]}]
+            decision = auto.material_update(current, prior, 'new-main')
+            self.assertTrue(decision['material'])
+            self.assertEqual(decision['reason'], 'review_context_changed')
+
     def test_own_qualification_comment_does_not_requeue_an_unpublished_approval(self):
         from agentops.model import digest
         with tempfile.TemporaryDirectory() as directory:

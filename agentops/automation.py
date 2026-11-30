@@ -92,13 +92,37 @@ class AutoReview:
         cached = notes.get(str(pr['number']), {})
         if (all(pr.get(key) for key in ('base_sha', 'base_ref', 'head_repo', 'updated_at')) and
                 cached.get('inventory_identity') == inventory_identity and
-                cached.get('main_sha') == main_sha and cached.get('material') is False):
+                (cached.get('main_sha') == main_sha or cached.get('reason') == 'unchanged_reviewed_head')
+                and cached.get('material') is False):
             try:
                 recorded = evidence.get(cached['evidence']['sha256'])
                 if recorded == {key: value for key, value in cached.items() if key != 'evidence'}:
                     prior_proof = evidence.get(cached['prior_review']['sha256']) if cached.get('prior_review') else {}
-                    if not unpublished_revision(prior_proof, pr['head_sha'], main_sha):
-                        return cached
+                    same_main = cached.get('main_sha') == main_sha
+                    latest = {} if same_main else next((job for job in
+                        sorted(prior, key=lambda job: job.get('created', 0), reverse=True)
+                        if job.get('state') in ('ready', 'held', 'reviewed', 'awaiting_ci', 'needs_followup', 'stale')
+                        and (job.get('result') or {}).get('evidence_record')), {})
+                    can_rebind = (cached.get('reason') == 'unchanged_reviewed_head' and
+                        prior_proof.get('number') == pr['number'] and prior_proof.get('head_sha') == pr['head_sha'] and
+                        latest.get('id') == cached.get('source_job') and
+                        (latest.get('result') or {}).get('evidence_record') == cached.get('prior_review'))
+                    if ((same_main or can_rebind) and not unpublished_revision(
+                            prior_proof, pr['head_sha'], main_sha, latest.get('main_sha'))):
+                        if same_main:
+                            return cached
+                        previous = evidence.get(prior_proof['reviewed_pr_evidence']['sha256'])
+                        threads = self.launcher.github.review_threads(pr['number'], expected_head=pr['head_sha'])
+                        if threads != previous.get('threads', []):
+                            return {'material': True, 'reason': 'review_context_changed',
+                                    'source_job': latest['id']}
+                        # Identical source/discussion remains analysed when only upstream
+                        # main moves. This receipt never carries approval or qualification.
+                        rebound = {key: value for key, value in cached.items() if key != 'evidence'}
+                        rebound.update(main_sha=main_sha, inventory_identity=inventory_identity,
+                                       current_inventory=evidence.put(pr), recorded_at=time.time())
+                        notes[str(pr['number'])] = {**rebound, 'evidence': evidence.put(rebound)}
+                        return notes[str(pr['number'])]
             except (OSError, ValueError, KeyError, TypeError):
                 pass
         candidates = sorted(prior, key=lambda j: j.get('created', 0), reverse=True)
