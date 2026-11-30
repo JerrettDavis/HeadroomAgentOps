@@ -94,6 +94,24 @@ class FakeAPI:
 
 
 class InventoryTests(unittest.TestCase):
+    def test_write_boundary_thread_refresh_checks_head_and_complete_pagination(self):
+        for live_head in (HEAD, 'c' * 40):
+            with self.subTest(live_head=live_head):
+                api = FakeAPI()
+                def transport(method, endpoint, payload=None):
+                    data = api(method, endpoint, payload)
+                    if endpoint == 'graphql' and 'AgentOpsThreads' in payload['query']:
+                        data['data']['repository']['pullRequest']['headRefOid'] = live_head
+                    return data
+                github = GitHub('o/r', transport, page_size=1)
+                if live_head != HEAD:
+                    with self.assertRaises(ValueError):
+                        github.review_threads(1, expected_head=HEAD)
+                else:
+                    threads = github.review_threads(1, expected_head=HEAD)
+                    self.assertEqual([t['id'] for t in threads], ['thread-1'])
+                    self.assertEqual(len(threads[0]['comments']), 2)
+
     def test_discovery_preserves_review_requests_even_without_required_decision(self):
         api = FakeAPI()
         api.prs[0].update(reviewDecision=None, reviewRequests={'totalCount': 2})

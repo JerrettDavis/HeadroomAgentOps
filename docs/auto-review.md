@@ -66,6 +66,13 @@ Held Dependabot preparation is requalified when main changes, even when the prio
 worker proposed only a comment. Existing same-revision attempts still prevent an
 unlimited sequence of repair sessions, and repair/publication gates still apply.
 
+Approval is blocked while any Devin review thread remains unresolved, including
+outdated threads. Thread coverage or a worker's claim that a finding is fixed or
+erroneous does not waive the hold. Resolve a thread on GitHub only after verifying
+the fix or error with concrete evidence, then requalify the review. The publisher
+fetches current discussion and resolution state immediately before approval;
+Devin inline comments without verified thread-resolution metadata also block it.
+
 Failed workers retry with an increasing delay, starting at five minutes and
 capped at one hour for the same head/main. Successful or active work takes
 precedence over old failures. Other PRs and new revisions remain eligible.

@@ -27,7 +27,7 @@ QUEUE_IDENTITIES = '''query AgentOpsQueueIdentities($owner:String!,$name:String!
  author {login} headRepository {nameWithOwner}} totalCount pageInfo {hasNextPage endCursor} } } }'''
 THREADS = '''query AgentOpsThreads($owner:String!,$name:String!,$number:Int!,
  $cursor:String,$size:Int!) { repository(owner:$owner,name:$name) {
- pullRequest(number:$number) { reviewThreads(first:$size,after:$cursor) {
+ pullRequest(number:$number) { headRefOid reviewThreads(first:$size,after:$cursor) {
  nodes { id isResolved isOutdated path line comments(first:100) {
  nodes { id databaseId body url createdAt updatedAt author {login} }
  pageInfo {hasNextPage endCursor} } }
@@ -297,6 +297,32 @@ class GitHub:
                 'selection': numbers,
                 'collected_at': datetime.datetime.now(datetime.timezone.utc).isoformat()}
 
+    def review_threads(self, number, expected_head=None):
+        """Fetch every thread/comment; approval callers also bind each page to the head."""
+        def fetch(cursor):
+            data = self.graphql(THREADS, {'owner': self.owner, 'name': self.name, 'number': number,
+                                         'cursor': cursor, 'size': self.page_size})
+            pull = data['repository']['pullRequest']
+            if expected_head is not None and pull.get('headRefOid') != expected_head:
+                raise ValueError('PR changed during thread collection')
+            return pull['reviewThreads']
+        threads = self._connection(fetch)
+        for thread in threads:
+            initial = thread['comments']
+            if initial['pageInfo']['hasNextPage']:
+                first = True
+                def fetch_comments(cursor):
+                    nonlocal first
+                    if first:
+                        first = False
+                        return initial
+                    data = self.graphql(THREAD_COMMENTS, {'id': thread['id'], 'cursor': cursor})
+                    return data['node']['comments']
+                thread['comments'] = self._connection(fetch_comments)
+            else:
+                thread['comments'] = initial['nodes']
+        return threads
+
     def pull(self, number, discussion_only=False):
         if type(number) is not int or number <= 0:
             raise ValueError('PR number must be a positive integer')
@@ -319,25 +345,7 @@ class GitHub:
         pr['comments'] = self.pages(f'repos/{self.repo}/issues/{number}/comments')
         pr['reviews'] = self.pages(f'repos/{self.repo}/pulls/{number}/reviews')
         pr['review_comments'] = self.pages(f'repos/{self.repo}/pulls/{number}/comments')
-        def fetch(cursor):
-            data = self.graphql(THREADS, {'owner': self.owner, 'name': self.name, 'number': number,
-                                         'cursor': cursor, 'size': self.page_size})
-            return data['repository']['pullRequest']['reviewThreads']
-        pr['threads'] = self._connection(fetch)
-        for thread in pr['threads']:
-            initial = thread['comments']
-            if initial['pageInfo']['hasNextPage']:
-                first = True
-                def fetch_comments(cursor):
-                    nonlocal first
-                    if first:
-                        first = False
-                        return initial
-                    data = self.graphql(THREAD_COMMENTS, {'id': thread['id'], 'cursor': cursor})
-                    return data['node']['comments']
-                thread['comments'] = self._connection(fetch_comments)
-            else:
-                thread['comments'] = initial['nodes']
+        pr['threads'] = self.review_threads(number)
         if not discussion_only:
             pr['checks'] = self.pages(f'repos/{self.repo}/commits/{head["sha"]}/check-runs', 'check_runs')
             pr['statuses'] = self.pages(f'repos/{self.repo}/commits/{head["sha"]}/statuses')
