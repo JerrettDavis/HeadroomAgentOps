@@ -94,6 +94,13 @@ class FakeAPI:
 
 
 class InventoryTests(unittest.TestCase):
+    def test_discovery_preserves_review_requests_even_without_required_decision(self):
+        api = FakeAPI()
+        api.prs[0].update(reviewDecision=None, reviewRequests={'totalCount': 2})
+        snapshot = GitHub('o/r', api, page_size=1).snapshot(queue_only=True)
+        self.assertEqual(snapshot['prs'][0]['review_request_count'], 2)
+        self.assertEqual(snapshot['prs'][1]['review_request_count'], 0)
+
     def test_scheduling_context_has_complete_discussion_without_files_or_execution_inventory(self):
         api = FakeAPI()
         calls = []
@@ -177,9 +184,12 @@ class InventoryTests(unittest.TestCase):
             self.assertIn('AgentOpsSelection', payload['query'])
             self.assertIn('pullRequest(number:1)', payload['query'])
             self.assertNotIn('pullRequests(', payload['query'])
-            return {'data': {'repository': {'pr1': {**raw_pr(1), 'state': 'OPEN'}}}}
+            self.assertIn('reviewRequests { totalCount }', payload['query'])
+            return {'data': {'repository': {'pr1': {**raw_pr(1), 'state': 'OPEN',
+                                                    'reviewRequests': {'totalCount': 3}}}}}
         snapshot = GitHub('o/r', selected).snapshot(queue_only=True, numbers=[1])
         self.assertEqual([p['number'] for p in snapshot['prs']], [1])
+        self.assertEqual(snapshot['prs'][0]['review_request_count'], 3)
         self.assertTrue(snapshot['complete'])
         self.assertEqual(len(calls), 1)
 

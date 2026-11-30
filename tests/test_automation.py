@@ -294,6 +294,49 @@ class AutomationTests(unittest.TestCase):
              'title': f'PR {n}', 'updated_at': '2026-11-13'}
             for n, head, draft, author in prs]}
 
+    def test_requested_review_backlog_is_dispatched_without_required_decision(self):
+        for initialized in (False, True):
+            with self.subTest(initialized=initialized), tempfile.TemporaryDirectory() as directory:
+                auto, launcher = self.setup_auto(directory)
+                auto.configure({'new_prs': True})
+                snapshot = self.snapshot((2, 'a', False, 'user'))
+                snapshot['prs'][0].update(review_decision=None, review_request_count=1)
+                if initialized:
+                    auto.data.update(initialized=True, seen={'2': {'head': 'a', 'pending': None,
+                        'updated_at': snapshot['prs'][0]['updated_at']}})
+                launcher.github.snapshot.return_value = snapshot
+                auto.tick()
+                launcher.launch.assert_called_once()
+
+    def test_approved_requested_review_backlog_does_not_dispatch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            auto, launcher = self.setup_auto(directory)
+            auto.configure({'new_prs': True})
+            snapshot = self.snapshot((2, 'a', False, 'user'))
+            snapshot['prs'][0].update(review_decision='APPROVED', review_request_count=1)
+            launcher.github.snapshot.return_value = snapshot
+            auto.tick()
+            launcher.launch.assert_not_called()
+
+    def test_required_review_reuse_keeps_unresolved_hold_visible(self):
+        with tempfile.TemporaryDirectory() as directory:
+            auto, launcher = self.setup_auto(directory)
+            auto.configure({'updated_prs': True})
+            snapshot = self.snapshot((2, 'a', False, 'user'))
+            snapshot['prs'][0]['review_decision'] = 'REVIEW_REQUIRED'
+            launcher.github.snapshot.return_value = snapshot
+            launcher.ledger.jobs.return_value = [{'id': 'analysis', 'repo': 'o/r', 'number': 2,
+                'head_sha': 'a', 'main_sha': 'old-main', 'state': 'needs_followup', 'stale': False,
+                'run_id': 'prior', 'result': {'outcome': 'held', 'qualification_limits': ['Repair needed']}}]
+            launcher.ledger.get_run.return_value = {'stopped': False, 'config': {}}
+            auto.material_update = Mock(return_value={'material': False, 'reason': 'unchanged_reviewed_head',
+                                                     'source_job': 'analysis'})
+            auto.tick()
+            hold = auto.status()['attention'][0]
+            self.assertEqual(hold['state'], 'review_followup_required')
+            self.assertEqual(hold['reasons'], ['Repair needed'])
+            launcher.launch.assert_not_called()
+
     def test_new_updated_draft_and_restart(self):
         with tempfile.TemporaryDirectory() as directory:
             auto, launcher = self.setup_auto(directory)

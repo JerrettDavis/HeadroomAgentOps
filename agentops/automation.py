@@ -253,7 +253,9 @@ class AutoReview:
                 event = old.get('pending') if old else None
                 prior = [j for j in jobs if j['number'] == pr['number']]
                 target_review_required = False
-                required = pr.get('review_decision') == 'REVIEW_REQUIRED'
+                required = (pr.get('review_decision') == 'REVIEW_REQUIRED' or
+                            (pr.get('review_decision') != 'APPROVED' and
+                             pr.get('review_request_count', 0) > 0))
                 if self.data['initialized']:
                     if old is None:
                         event = 'new_prs'
@@ -342,9 +344,13 @@ class AutoReview:
                         if not decision['material']:
                             current[key]['pending'] = None
                             current[key]['context_pending'] = False
+                            source = next((j for j in prior if j.get('id') == decision['source_job']), {})
+                            reasons = ((source.get('result') or {}).get('qualification_limits') or
+                                       ['A qualified review decision is still required; source analysis was reused.'])
                             attention.append({'number': pr['number'], 'head_sha': head,
-                                              'state': 'review_reused',
-                                              'reasons': [decision['reason']],
+                                              'state': 'review_followup_required' if required else 'review_reused',
+                                              'reasons': reasons if required else [decision['reason']],
+                                              'reuse_reason': decision['reason'],
                                               'source_job': decision['source_job']})
                             continue
                     selected.append(pr['number'])

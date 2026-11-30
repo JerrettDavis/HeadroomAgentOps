@@ -17,7 +17,7 @@ QUEUE = '''query AgentOpsQueue($owner:String!,$name:String!,$cursor:String,$size
  repository(owner:$owner,name:$name) { pullRequests(first:$size,after:$cursor,
  states:OPEN,orderBy:{field:CREATED_AT,direction:ASC}) {
  nodes { number title body url author { login } headRefOid baseRefOid baseRefName
- headRefName isDraft updatedAt reviewDecision mergeable mergeStateStatus
+ headRefName isDraft updatedAt reviewDecision reviewRequests { totalCount } mergeable mergeStateStatus
  headRepository { nameWithOwner } }
  totalCount pageInfo {hasNextPage endCursor} } } }'''
 QUEUE_IDENTITIES = '''query AgentOpsQueueIdentities($owner:String!,$name:String!,
@@ -217,7 +217,9 @@ class GitHub:
                 'base_ref': raw['baseRefName'], 'head_ref': raw['headRefName'],
                 'head_repo': (raw.get('headRepository') or {}).get('nameWithOwner'),
                 'draft': raw['isDraft'], 'updated_at': raw['updatedAt'],
-                'review_decision': raw.get('reviewDecision'), 'mergeable': raw['mergeable'],
+                'review_decision': raw.get('reviewDecision'),
+                'review_request_count': (raw.get('reviewRequests') or {}).get('totalCount', 0),
+                'mergeable': raw['mergeable'],
                 'merge_state': raw['mergeStateStatus']}
 
     def snapshot(self, queue_only=False, numbers=None):
@@ -273,7 +275,7 @@ class GitHub:
         before = self.main_sha()
         prs = []
         fields = ('state number title body url author {login} headRefOid baseRefOid baseRefName '
-                  'headRefName isDraft updatedAt reviewDecision mergeable mergeStateStatus '
+                  'headRefName isDraft updatedAt reviewDecision reviewRequests { totalCount } mergeable mergeStateStatus '
                   'headRepository {nameWithOwner}')
         for start in range(0, len(numbers), self.page_size):
             batch = numbers[start:start + self.page_size]

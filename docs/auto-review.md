@@ -3,7 +3,8 @@
 Start the dashboard with `python -m agentops panel` and open **Automatic reviews**
 from the header icon:
 
-- **Review new PRs automatically** schedules newly observed PRs and unreviewed required-review backlog.
+- **Review new PRs automatically** schedules newly observed PRs and unreviewed required-review backlog,
+  including explicit review requests when GitHub has not marked the PR approved.
 - **Review updated PRs automatically** checks the PR contribution when its head commit changes.
   With verified prior analysis, unchanged contributions (including main updates
   and mechanical conflict resolutions) and dependency-only updates skip agent work.
@@ -55,6 +56,12 @@ qualification follow-ups. Completed mandatory attempts that still lack a decisio
 are shown as unresolved holds rather than rerun in an unlimited model loop.
 Existing manual review and requalification controls remain available for resolving
 these holds. A new head or main permits a fresh required-review attempt.
+
+Saved worker outcomes of `held` and `needs_followup` remain eligible for evidence
+refresh. New discussion, notices, or terminal CI failures can queue a follow-up;
+unchanged blockers do not repeatedly launch agents. Reusing source analysis for
+a required or requested review keeps a `review_followup_required` attention item
+with the saved qualification reasons. Source reuse alone never completes the review.
 
 Failed workers retry with an increasing delay, starting at five minutes and
 capped at one hour for the same head/main. Successful or active work takes
