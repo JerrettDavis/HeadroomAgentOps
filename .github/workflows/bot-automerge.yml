@@ -96,12 +96,27 @@ jobs:
             // GitHub enforces protected-branch reviews and checks; never request admin bypass.
             if (branch.protected) {
               const fresh = (await github.rest.pulls.get({owner, repo, pull_number})).data;
-              if (fresh.head.sha !== ref || fresh.state !== 'open' || fresh.draft) continue;
-              await github.graphql(`mutation($id:ID!,$mergeMethod:PullRequestMergeMethod!,$sha:GitObjectID!) {
-                enablePullRequestAutoMerge(input:{pullRequestId:$id,mergeMethod:$mergeMethod,expectedHeadOid:$sha}) {
-                  pullRequest {number autoMergeRequest {enabledAt}}
+              const isCurrent = current => current.head.sha === ref && current.state === 'open' &&
+                !current.draft && current.head.repo?.full_name === fullName &&
+                current.base.repo.full_name === fullName && current.base.ref === repository.default_branch;
+              if (!isCurrent(fresh)) continue;
+              if (fresh.mergeable === true && fresh.mergeable_state === 'clean') {
+                await github.rest.pulls.merge({owner, repo, pull_number, sha: ref, merge_method: method});
+              } else {
+                try {
+                  await github.graphql(`mutation($id:ID!,$mergeMethod:PullRequestMergeMethod!,$sha:GitObjectID!) {
+                    enablePullRequestAutoMerge(input:{pullRequestId:$id,mergeMethod:$mergeMethod,expectedHeadOid:$sha}) {
+                      pullRequest {number autoMergeRequest {enabledAt}}
+                    }
+                  }`, {id: pr.node_id, mergeMethod: method.toUpperCase(), sha: ref});
+                } catch (error) {
+                  if (error.errors?.length !== 1 ||
+                      error.errors[0].message !== 'Pull request Pull request is in clean status') throw error;
+                  const current = (await github.rest.pulls.get({owner, repo, pull_number})).data;
+                  if (!isCurrent(current) || current.mergeable !== true || current.mergeable_state !== 'clean') throw error;
+                  await github.rest.pulls.merge({owner, repo, pull_number, sha: ref, merge_method: method});
                 }
-              }`, {id: pr.node_id, mergeMethod: method.toUpperCase(), sha: ref});
+              }
             } else {
               await github.rest.pulls.merge({owner, repo, pull_number, sha: ref, merge_method: method});
             }
