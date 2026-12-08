@@ -110,7 +110,8 @@ jobs:
                     }
                   }`, {id: pr.node_id, mergeMethod: method.toUpperCase(), sha: ref});
                 } catch (error) {
-                  if (!error.errors?.some(e => e.message === 'Pull request Pull request is in clean status')) throw error;
+                  if (error.errors?.length !== 1 ||
+                      error.errors[0].message !== 'Pull request Pull request is in clean status') throw error;
                   const current = (await github.rest.pulls.get({owner, repo, pull_number})).data;
                   if (!isCurrent(current) || current.mergeable !== true || current.mergeable_state !== 'clean') throw error;
                   await github.rest.pulls.merge({owner, repo, pull_number, sha: ref, merge_method: method});

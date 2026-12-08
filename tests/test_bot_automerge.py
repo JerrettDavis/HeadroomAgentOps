@@ -82,7 +82,7 @@ async function run(mode) {
     getBranch:async()=>({data:{protected:true}}),listCommitStatusesForRef:async()=>[]},
     pulls:{get:async()=>{
       gets++;
-      const state = mode === 'blocked' || mode === 'other-error' ||
+      const state = mode === 'blocked' || mode === 'other-error' || mode === 'multiple-errors' ||
         (mode.startsWith('race') && gets < 3) ? 'blocked' : 'clean';
       const pr = makePr(state);
       if ((mode === 'changed' && gets === 2) ||
@@ -95,14 +95,16 @@ async function run(mode) {
       graphqlCalls++;
       if (mode.startsWith('race')) throw {errors:[{message:'Pull request Pull request is in clean status'}]};
       if (mode === 'other-error') throw new Error('unexpected error');
+      if (mode === 'multiple-errors') throw {errors:[{message:'Pull request Pull request is in clean status'},
+        {message:'another error'}]};
     }};
   const execution = vm.runInNewContext('(async()=>{'+SCRIPT+'})()', {github,context,core:{info:()=>{}}});
-  if (mode === 'race-changed' || mode === 'other-error') await assert.rejects(execution);
+  if (['race-changed','other-error','multiple-errors'].includes(mode)) await assert.rejects(execution);
   else await execution;
   assert.equal(merges, ['clean','race'].includes(mode) ? 1 : 0);
-  assert.equal(graphqlCalls, ['race','race-changed','blocked','other-error'].includes(mode) ? 1 : 0);
+  assert.equal(graphqlCalls, ['race','race-changed','blocked','other-error','multiple-errors'].includes(mode) ? 1 : 0);
 }
-(async()=>{for(const mode of ['clean','race','pending','blocked','changed','race-changed','other-error']) await run(mode);})()
+(async()=>{for(const mode of ['clean','race','pending','blocked','changed','race-changed','other-error','multiple-errors']) await run(mode);})()
   .catch(error=>{console.error(error);process.exitCode=1;});
 """
         harness = "const SCRIPT = " + json.dumps(script) + ";\n" + harness
