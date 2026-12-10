@@ -11,6 +11,60 @@ from agentops.evidence import Evidence
 
 
 class AutomationTests(unittest.TestCase):
+    def cached_unchanged_head(self, directory, approval=False):
+        from agentops.model import digest
+        auto, launcher = self.setup_auto(directory)
+        evidence = Evidence(Path(directory) / 'evidence')
+        previous = {'number': 2, 'head_sha': 'a', 'base_ref': 'main', 'base_sha': 'base',
+                    'head_repo': 'o/r', 'updated_at': 'old', 'files': [], 'comments': []}
+        body = 'Saved review; qualification remains held.'
+        current = {**previous, 'updated_at': 'new', 'comments': [{'id': 1, 'body': body}]}
+        proof = {'number': 2, 'head_sha': 'a', 'reviewed_pr_evidence': evidence.put(previous),
+                 'own_discussion_entries': [{'kind': 'comment', 'id': 1, 'body_hash': digest(body)}],
+                 'actions': [{'kind': 'review', 'event': 'APPROVE' if approval else 'COMMENT'}]}
+        prior = [{'id': 'source', 'created': 1, 'state': 'needs_followup', 'head_sha': 'a',
+                  'main_sha': 'old-main', 'result': {**proof, 'evidence_record': evidence.put(proof)}}]
+        launcher.github.pull.return_value = current
+        launcher.github.review_threads.return_value = []
+        self.assertFalse(auto.material_update(current, prior, 'old-main')['material'])
+        return auto, launcher, evidence, current, prior
+
+    def test_source_receipt_is_rebound_without_discussion_fetch_after_main_only_update(self):
+        with tempfile.TemporaryDirectory() as directory:
+            auto, launcher, evidence, current, prior = self.cached_unchanged_head(directory)
+            decision = auto.material_update(current, prior, 'new-main')
+            self.assertFalse(decision['material'])
+            self.assertEqual(decision['main_sha'], 'new-main')
+            self.assertEqual(evidence.get(decision['current_inventory']['sha256']), current)
+            self.assertEqual(auto.data['review_notes']['2']['main_sha'], 'new-main')
+            launcher.github.pull.assert_called_once_with(2, discussion_only=True)
+
+    def test_main_only_source_receipt_cannot_hide_unpublished_approval_without_proof_main(self):
+        with tempfile.TemporaryDirectory() as directory:
+            auto, launcher, evidence, current, prior = self.cached_unchanged_head(directory, approval=True)
+            decision = auto.material_update(current, prior, 'new-main')
+            self.assertTrue(decision['material'])
+            self.assertEqual(decision['reason'], 'unpublished_approval_requires_qualification')
+
+    def test_main_only_source_receipt_cannot_hide_newer_local_analysis(self):
+        with tempfile.TemporaryDirectory() as directory:
+            auto, launcher, evidence, current, prior = self.cached_unchanged_head(directory)
+            proof = {key: value for key, value in prior[0]['result'].items() if key != 'evidence_record'}
+            proof['findings'] = [{'severity': 'important', 'description': 'New local evidence'}]
+            prior.append({**prior[0], 'id': 'newer', 'created': 2,
+                          'result': {**proof, 'evidence_record': evidence.put(proof)}})
+            decision = auto.material_update(current, prior, 'new-main')
+            self.assertEqual(decision['source_job'], 'newer')
+
+    def test_main_only_source_receipt_cannot_hide_changed_thread_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            auto, launcher, evidence, current, prior = self.cached_unchanged_head(directory)
+            launcher.github.review_threads.return_value = [{'id': 'new-devin-thread', 'isResolved': False,
+                'comments': [{'author': {'login': 'devin-ai-integration'}}]}]
+            decision = auto.material_update(current, prior, 'new-main')
+            self.assertTrue(decision['material'])
+            self.assertEqual(decision['reason'], 'review_context_changed')
+
     def test_own_qualification_comment_does_not_requeue_an_unpublished_approval(self):
         from agentops.model import digest
         with tempfile.TemporaryDirectory() as directory:
@@ -294,6 +348,49 @@ class AutomationTests(unittest.TestCase):
              'title': f'PR {n}', 'updated_at': '2026-11-13'}
             for n, head, draft, author in prs]}
 
+    def test_requested_review_backlog_is_dispatched_without_required_decision(self):
+        for initialized in (False, True):
+            with self.subTest(initialized=initialized), tempfile.TemporaryDirectory() as directory:
+                auto, launcher = self.setup_auto(directory)
+                auto.configure({'new_prs': True})
+                snapshot = self.snapshot((2, 'a', False, 'user'))
+                snapshot['prs'][0].update(review_decision=None, review_request_count=1)
+                if initialized:
+                    auto.data.update(initialized=True, seen={'2': {'head': 'a', 'pending': None,
+                        'updated_at': snapshot['prs'][0]['updated_at']}})
+                launcher.github.snapshot.return_value = snapshot
+                auto.tick()
+                launcher.launch.assert_called_once()
+
+    def test_approved_requested_review_backlog_does_not_dispatch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            auto, launcher = self.setup_auto(directory)
+            auto.configure({'new_prs': True})
+            snapshot = self.snapshot((2, 'a', False, 'user'))
+            snapshot['prs'][0].update(review_decision='APPROVED', review_request_count=1)
+            launcher.github.snapshot.return_value = snapshot
+            auto.tick()
+            launcher.launch.assert_not_called()
+
+    def test_required_review_reuse_keeps_unresolved_hold_visible(self):
+        with tempfile.TemporaryDirectory() as directory:
+            auto, launcher = self.setup_auto(directory)
+            auto.configure({'updated_prs': True})
+            snapshot = self.snapshot((2, 'a', False, 'user'))
+            snapshot['prs'][0]['review_decision'] = 'REVIEW_REQUIRED'
+            launcher.github.snapshot.return_value = snapshot
+            launcher.ledger.jobs.return_value = [{'id': 'analysis', 'repo': 'o/r', 'number': 2,
+                'head_sha': 'a', 'main_sha': 'old-main', 'state': 'needs_followup', 'stale': False,
+                'run_id': 'prior', 'result': {'outcome': 'held', 'qualification_limits': ['Repair needed']}}]
+            launcher.ledger.get_run.return_value = {'stopped': False, 'config': {}}
+            auto.material_update = Mock(return_value={'material': False, 'reason': 'unchanged_reviewed_head',
+                                                     'source_job': 'analysis'})
+            auto.tick()
+            hold = auto.status()['attention'][0]
+            self.assertEqual(hold['state'], 'review_followup_required')
+            self.assertEqual(hold['reasons'], ['Repair needed'])
+            launcher.launch.assert_not_called()
+
     def test_new_updated_draft_and_restart(self):
         with tempfile.TemporaryDirectory() as directory:
             auto, launcher = self.setup_auto(directory)
@@ -402,6 +499,43 @@ class AutomationTests(unittest.TestCase):
             self.assertEqual(hold['state'], 'target_qualification_required')
             self.assertEqual(hold['source_job'], 'review')
             self.assertIn('main changed', hold['reasons'][0])
+
+    def test_old_main_dependabot_repair_hold_gets_current_target_review(self):
+        with tempfile.TemporaryDirectory() as directory:
+            auto, launcher = self.setup_auto(directory)
+            auto.configure({'new_prs': True, 'updated_prs': True})
+            snapshot = self.snapshot((2, 'a', False, 'dependabot[bot]'))
+            snapshot['prs'][0]['review_decision'] = 'REVIEW_REQUIRED'
+            launcher.github.snapshot.return_value = snapshot
+            launcher.ledger.jobs.return_value = [{'id': 'repair', 'repo': 'o/r', 'number': 2,
+                'head_sha': 'a', 'main_sha': 'old-main', 'state': 'needs_followup', 'run_id': 'old',
+                'result': {'outcome': 'held', 'qualification_limits': ['Repair execution was held'],
+                           'actions': [{'kind': 'review', 'event': 'COMMENT'}]}}]
+            launcher.ledger.get_run.return_value = {'stopped': False, 'config': {'publish': True}}
+            auto.material_update = Mock(return_value={'material': False, 'reason': 'unchanged_reviewed_head',
+                                                     'source_job': 'repair'})
+            auto.tick()
+            launcher.launch.assert_called_once()
+            auto.material_update.assert_not_called()
+            self.assertEqual(auto.status()['attention'][0]['state'], 'target_qualification_required')
+
+    def test_same_main_dependabot_repair_hold_does_not_repeat_sessions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            auto, launcher = self.setup_auto(directory)
+            auto.configure({'new_prs': True, 'updated_prs': True})
+            snapshot = self.snapshot((2, 'a', False, 'dependabot[bot]'))
+            snapshot['prs'][0]['review_decision'] = 'REVIEW_REQUIRED'
+            launcher.github.snapshot.return_value = snapshot
+            launcher.ledger.jobs.return_value = [{'id': 'repair', 'repo': 'o/r', 'number': 2,
+                'head_sha': 'a', 'main_sha': 'm' * 40, 'state': 'needs_followup', 'run_id': 'current',
+                'result': {'outcome': 'held', 'require_decision': True,
+                           'qualification_limits': ['Repair execution was held'],
+                           'actions': [{'kind': 'review', 'event': 'COMMENT'}]}}]
+            launcher.ledger.get_run.return_value = {'stopped': False, 'config': {'publish': True}}
+            auto.tick()
+            auto.tick()
+            launcher.launch.assert_not_called()
+            self.assertEqual(auto.status()['attention'][0]['reasons'], ['Repair execution was held'])
 
     def test_new_current_main_analysis_supersedes_old_approval_hold(self):
         with tempfile.TemporaryDirectory() as directory:

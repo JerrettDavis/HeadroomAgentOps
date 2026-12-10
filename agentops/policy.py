@@ -5,6 +5,7 @@ import re
 from .planning import HOLDS
 from .approval_baseline import inherited_approval_source
 from .checks import effective_ci
+from .discussion import devin_review_holds
 
 
 def revision_gate(original, current, main_sha, live_main):
@@ -45,6 +46,7 @@ def terminal_ci_refresh(original, current, main_sha):
 
 def gate(original, current, main_sha, live_main, result, notices):
     reasons = revision_gate(original, current, main_sha, live_main)
+    reasons.extend(devin_review_holds(current))
     if original.get('checks_hash') != current.get('checks_hash'):
         refresh = result.get('ci_refresh')
         verified_refresh = terminal_ci_refresh(original, current, live_main)
