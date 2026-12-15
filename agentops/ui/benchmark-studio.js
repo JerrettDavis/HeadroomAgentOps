@@ -11,11 +11,8 @@
   let initialized = false, loading = false, busy = false, visible = !host.hidden;
   const terminal = new Set(['completed','failed','cancelled','interrupted','recoverable']);
   async function request(path, payload) {
-    const auth = await fetch('/api/launcher');
-    if (!auth.ok) throw Error('Dashboard authentication unavailable. Refresh and try again.');
-    const {token, launch_token} = await auth.json();
-    const response = await fetch(path, {method:payload === undefined ? 'GET' : 'POST',
-      headers:{'Content-Type':'application/json','X-Launch-Token':token || launch_token || ''},
+    const response = await window.agentopsApi.authorizedFetch(path, {method:payload === undefined ? 'GET' : 'POST',
+      headers:{'Content-Type':'application/json'},
       ...(payload === undefined ? {} : {body:JSON.stringify(payload)})});
     const data = await response.json();
     if (!response.ok) throw Error(data.error || 'Studio request failed. Refresh saved jobs before retrying.');
@@ -45,8 +42,12 @@
     }
     renderHistory();
   }
+  let renderedHistory, historyNode;
   function renderHistory() {
     const section = root.querySelector('[data-studio-history]');
+    const signature = JSON.stringify(jobs);
+    if (section === historyNode && signature === renderedHistory) return;
+    historyNode = section; renderedHistory = signature;
     section.innerHTML = `<h3>Saved experiments</h3>${jobs.length ? `<div class="studio-history">${jobs.map(job => `<article><div><strong>${esc(job.label || job.id.slice(0,8))}</strong><small>${esc(typeof job.created_at==='number'?new Date(job.created_at*1000).toLocaleString():job.created_at)}</small></div><span>${esc(job.state)} · simulator</span>${job.state === 'completed' ? `<button type="button" data-result="${esc(job.id)}">Explore results ${esc(job.id.slice(0,8))}</button>` : !terminal.has(job.state) ? `<button type="button" data-studio-cancel="${esc(job.id)}">Cancel experiment</button>` : '<small>Evidence unavailable. Inspect job diagnostics below.</small>'}</article>`).join('')}</div>` : '<p>No Studio runs yet. Start a demo above to create your first comparison.</p>'}`;
   }
   function renderResults(panel) {
@@ -88,7 +89,7 @@
     } finally { busy = false; root.querySelectorAll('[data-demo]').forEach(b=>b.disabled=active); }
   }
   async function refresh() {
-    if (loading || !visible) return;
+    if (loading || !visible || document.hidden) return;
     loading = true;
     try {
       const state = await request('/api/benchmarks/studio');
@@ -131,7 +132,9 @@
     } catch (error) { status(error.message); window.agentopsFeedback.notify(error.message, 'error'); }
     finally { delete root.dataset.actionPending; window.agentopsFeedback.busy(button, false); }
   });
+  document.addEventListener('agentops-refresh', () => { if(visible) refresh(); });
+  document.addEventListener('visibilitychange', () => { if(visible && window.agentopsApi.shouldPoll('benchmarks')) refresh(); });
   document.addEventListener('agentops-view', event => { visible = event.detail?.view === 'benchmarks'; if (visible) refresh(); });
-  setInterval(()=> { if (visible && !document.hidden) refresh(); },2000);
+  setInterval(()=> { if (visible && window.agentopsApi.shouldPoll('benchmarks')) refresh(); },2000);
   if (visible) refresh();
 })();

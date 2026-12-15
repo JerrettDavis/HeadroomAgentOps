@@ -1,4 +1,5 @@
 import contextlib
+import gzip
 import json
 import tempfile
 import threading
@@ -107,11 +108,16 @@ class PanelTests(unittest.TestCase):
                         self.assertTrue(response.read().startswith(signature))
                 with self.assertRaises(HTTPError):
                     urlopen(base + '/brand/unknown.svg')
-                for name in ('marked.js', 'purify.js', 'markdown.js', 'merge-priority.js'):
+                for name in ('api.js', 'marked.js', 'purify.js', 'markdown.js', 'merge-priority.js'):
                     with urlopen(base + '/ui/' + name) as response:
                         self.assertEqual(response.headers['Content-Type'], 'text/javascript; charset=utf-8')
                         self.assertIn("script-src 'self'", response.headers['Content-Security-Policy'])
                         self.assertGreater(len(response.read()), 100)
+                        etag = response.headers.get('ETag')
+                        self.assertIsNotNone(etag)
+                    with self.assertRaises(HTTPError) as unchanged:
+                        urlopen(Request(base + '/ui/' + name, headers={'If-None-Match': etag}))
+                    self.assertEqual(unchanged.exception.code, 304)
                 with self.assertRaises(HTTPError):
                     urlopen(base + '/ui/unknown.js')
                 for route in ('/ui/../panel.py', '/brand/../../agentops.toml',
@@ -120,10 +126,39 @@ class PanelTests(unittest.TestCase):
                         urlopen(base + route)
                     self.assertEqual(traversal.exception.code, 404)
                 with urlopen(base + '/api/report') as response:
-                    self.assertEqual(json.load(response)['total'], 1)
+                    full = json.load(response)
+                    self.assertEqual(full['total'], 1)
                     self.assertEqual(response.headers['Cache-Control'], 'no-store')
+                with urlopen(base + '/api/report') as response:
+                    self.assertEqual(json.load(response)['generated'], full['generated'])
+                with urlopen(base + '/api/report?fresh=1') as response:
+                    self.assertGreater(json.load(response)['generated'], full['generated'])
+                with urlopen(base + '/api/launcher?compact=1') as response:
+                    compact = json.load(response)
+                    self.assertNotIn('review_notes', compact['automation'])
+                    self.assertNotIn('attention', compact['automation'])
+                    self.assertEqual(compact['automation']['attention_counts'], {'holds': 0, 'reused': 0})
+                with urlopen(base + '/api/launcher') as response:
+                    self.assertNotIn('attention_counts', json.load(response)['automation'])
+                with urlopen(base + '/api/maintenance?summary=1') as response:
+                    self.assertEqual(set(json.load(response)), {'alert', 'settings', 'fresh'})
+                with urlopen(Request(base + '/api/report?compact=1',
+                                     headers={'Accept-Encoding': 'gzip'})) as response:
+                    self.assertEqual(response.headers['Content-Encoding'], 'gzip')
+                    self.assertEqual(json.loads(gzip.decompress(response.read()))['total'], 1)
+                    self.assertEqual(response.headers['Vary'], 'Accept-Encoding')
+                with urlopen(Request(base + '/api/report?compact=1',
+                                     headers={'Accept-Encoding': 'gzip;q=0, *;q=1'})) as response:
+                    self.assertIsNone(response.headers.get('Content-Encoding'))
+                    self.assertEqual(json.load(response)['total'], 1)
+                with urlopen(base + '/api/report?compact=1&fresh=1') as response:
+                    self.assertEqual(json.load(response)['total'], 1)
+                    self.assertIsNone(response.headers.get('Content-Encoding'))
                 with self.assertRaises(HTTPError) as error:
                     urlopen(base + '/api/report?run=absent')
+                self.assertEqual(error.exception.code, 404)
+                with self.assertRaises(HTTPError) as error:
+                    urlopen(base + '/api/report?compact=1&run=absent')
                 self.assertEqual(error.exception.code, 404)
                 with self.assertRaises(HTTPError):
                     urlopen(base + '/api/report', data=b'{}')

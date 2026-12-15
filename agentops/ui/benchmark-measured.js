@@ -18,9 +18,7 @@ let savedDesigns=[];
 let sourceCapabilities=null;
   const terminal=new Set(['completed','cancelled','failed','interrupted','recoverable']);
   async function request(path,payload){
-    const auth=await fetch('/api/launcher');if(!auth.ok)throw Error('Dashboard authentication unavailable. Refresh and try again.');
-    const token=await auth.json();
-    const response=await fetch(path,{method:payload===undefined?'GET':'POST',headers:{'Content-Type':'application/json','X-Launch-Token':token.token||token.launch_token||''},...(payload===undefined?{}:{body:JSON.stringify(payload)})});
+    const response=await window.agentopsApi.authorizedFetch(path,{method:payload===undefined?'GET':'POST',headers:{'Content-Type':'application/json'},...(payload===undefined?{}:{body:JSON.stringify(payload)})});
     const data=await response.json();if(!response.ok)throw Error(data.error||'Measured experiment request failed. Refresh saved groups before retrying.');return data;
   }
   function pending(){try{return JSON.parse(localStorage.getItem(pendingKey)||'null');}catch{return null;}}
@@ -154,11 +152,18 @@ let sourceCapabilities=null;
     const cells=report?.cells||[];
     panel.innerHTML=`<p class="studio-eyebrow">03 / CHECK AND REVIEW</p><h3>Review every planned cell</h3><p class="studio-count">${cells.length} cells · ${report?.requests||0} provider requests</p><p class="studio-note">${report?.charges===false?'Offline fixture · no provider charges':esc(report?.notice||'Measured requests can incur provider charges.')}</p><div class="studio-matrix">${cells.map(c=>`<article>${recovering?`<label><input type="checkbox" data-m-retry-cell="${esc(c.id)}" ${retryCells.has(c.id)?'checked':''}> Retry ${esc(c.scenario)}${loadCaption(c)} / ${esc(c.model)}</label>`:''}<span>${esc(c.scenario)}${loadCaption(c)} · ${esc(c.feature)}</span><strong>${esc(c.provider)} / ${esc(c.model)}</strong><small>${esc(c.tool)} · ${design.repeats} baseline/candidate pairs</small></article>`).join('')}</div><h4>Pinned sources</h4><div class="measured-source-grid">${Object.entries(report?.resolved||{}).map(([key,source])=>`<article class="studio-source"><strong>${esc(key)}</strong><p><code>${esc(source.sha)}</code></p><small>${esc(source.provenance?.strategy||'local')}</small><p>Wheel <code>${esc(source.artifact_sha256)}</code></p></article>`).join('')}</div><h4>Preflight checks</h4><ul class="measured-checks">${(report?.checks||[]).map(c=>`<li data-ready="${c.ready}"><strong>${c.ready?'Ready':'Needs attention'}</strong> ${esc(c.description)}</li>`).join('')}</ul><p>Sources and configuration are reverified when the group is submitted. Cells run sequentially with a saved manifest and hashed evidence for each comparison.</p><button type="button" data-m-preflight>Recheck preflight</button>${recovering?recoveryActions():`<button type="button" data-m-launch ${!report?.ready||active||busy?'disabled':''}>Run measured experiment</button>`}`;
   }
+  let renderedHistory, renderedSetups;
   function renderHistory(){
+    const signature=JSON.stringify(groups);
+    if(signature===renderedHistory){renderSetups();return;}
+    renderedHistory=signature;
     root.querySelector('[data-measured-history]').innerHTML=`<h3>Measured experiment history</h3>${groups.length?groups.map(g=>`<article class="measured-history-item"><div class="studio-section-title"><div><strong>${esc(g.label||g.id.slice(0,8))}</strong><small>${esc(g.group_state)} · ${esc(typeof g.created_at==='number'?new Date(g.created_at*1000).toLocaleString():g.created_at)}</small></div>${g.state==='completed'||g.state==='cancelled'?`<button type="button" data-open-group="${esc(g.id)}">Explore experiment ${esc(g.id.slice(0,8))}</button>`:!terminal.has(g.state)?`<button type="button" data-cancel-group="${esc(g.id)}">Cancel measured experiment</button>`:`<button type="button" data-recover-group="${esc(g.id)}">Review stopped experiment ${esc(g.id.slice(0,8))}</button>`}</div>${g.cells.length?`<div class="measured-cell-progress">${g.cells.map(c=>`<span data-cell-state="${esc(c.state)}">${esc(c.scenario)}${loadCaption(c)} · ${esc(c.provider)} · ${esc(c.feature)}: <strong>${esc(c.state)}</strong></span>`).join('')}</div>`:''}</article>`).join(''):'<p>No measured groups yet. Choose a template and preflight your sources to begin.</p>'}`;
     renderSetups();
   }
   function renderSetups(){
+    const signature=JSON.stringify(toolSetups);
+    if(signature===renderedSetups)return;
+    renderedSetups=signature;
     root.querySelector('[data-tool-history]').innerHTML=toolSetups.length?`<h3>Tool runtime setup</h3>${toolSetups.map(job=>`<article class="measured-history-item"><strong>${esc(job.label||job.id.slice(0,8))}</strong><p>${esc(job.state)}${job.setup?.available?' · pinned runtime ready':''}</p>${job.setup?.reason?`<p class="studio-note">${esc(job.setup.reason)}</p>`:''}${job.setup?.available&&job.setup.image_identity?`<p>Prepared image <code>${esc(job.setup.image_identity)}</code></p><button type="button" data-use-tool-image="${esc(job.id)}">Use prepared Docker runner</button>`:''}${job.collectable&&terminal.has(job.state)?`<button type="button" data-collect-tool="${esc(job.id)}">Collect existing tool setup</button>`:''}${!terminal.has(job.state)?`<button type="button" data-cancel-group="${esc(job.id)}">Cancel tool setup</button>`:''}</article>`).join('')}`:'';
   }
   function samples(cell,arm,key){
@@ -241,7 +246,7 @@ let sourceCapabilities=null;
     result.cells.filter(c=>c.state!=='completed'||c.decision?.status==='inconclusive').forEach(c=>retryCells.add(c.id));step=4;render();
   }
   async function refresh(){
-    if(!visible||loading)return;loading=true;
+    if(!visible||document.hidden||loading)return;loading=true;
     try{
       const state=await request('/api/benchmarks/measured');catalogue=state.catalogue;draft=state.draft;sources=state.sources;groups=state.groups;active=state.active;toolSetups=state.tool_setups||[];
       savedDesigns=state.designs||[];
@@ -370,7 +375,9 @@ let sourceCapabilities=null;
       else if(button.hasAttribute('data-m-export')){const url=URL.createObjectURL(new Blob([JSON.stringify({result,qualification},null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download='experiment-'+selected+'.json';a.click();URL.revokeObjectURL(url);}
     }catch(error){status(error.message);}
   });
+  document.addEventListener('agentops-refresh', () => { if(visible) refresh(); });
+  document.addEventListener('visibilitychange', () => { if(visible && window.agentopsApi.shouldPoll('benchmarks')) refresh(); });
   document.addEventListener('agentops-view',event=>{visible=event.detail?.view==='benchmarks';if(visible)refresh();});
   document.addEventListener('click',event=>{if(event.target.closest('[data-open-measured]'))root.scrollIntoView({block:'start'});});
-  setInterval(()=>{if(visible&&!document.hidden)refresh();},2000);if(visible)refresh();
+  setInterval(()=>{if(visible&&window.agentopsApi.shouldPoll('benchmarks'))refresh();},2000);if(visible)refresh();
 })();

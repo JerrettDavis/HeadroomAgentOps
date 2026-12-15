@@ -4,7 +4,7 @@
   if (!root) return;
   const selected = new Set(), secondary = new Set();
   let data = null, busy = false, polling = false, view = 'updates', signature = '';
-  let token = null, message = '';
+  let message = '';
   try { if (localStorage.getItem('agentops-view') === 'main-ci') view = 'main-ci'; } catch {}
   const el = (tag, value, cls) => {
     const item = document.createElement(tag);
@@ -35,12 +35,8 @@
     if (busy) return;
     busy = true; message = 'Submitting…'; root.setAttribute('aria-busy', 'true'); render(true);
     try {
-      if (!token) {
-        const r = await fetch('/api/launcher'); if (!r.ok) throw Error('Dashboard connection unavailable');
-        token = (await r.json()).token;
-      }
-      const r = await fetch('/api/maintenance/' + action, {method: 'POST',
-        headers: {'Content-Type': 'application/json', 'X-Launch-Token': token}, body: JSON.stringify(payload)});
+      const r = await window.agentopsApi.authorizedFetch('/api/maintenance/' + action, {method: 'POST',
+        headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
       const result = await r.json(); if (!r.ok) throw Error(result.error || 'Maintenance request failed');
       data = result; message = action === 'refresh' ? 'Refreshing PR inventory…' : 'Request saved. Progress appears below.';
       window.agentopsFeedback.notify(message);
@@ -50,7 +46,7 @@
   function render(force = false) {
     if (!data) {
       const status = el('p', message || 'Loading maintenance status…', 'maintenance-status');
-      status.setAttribute('role', 'status');
+      if (message) status.setAttribute('role', 'status');
       root.replaceChildren(el('h1', view === 'updates' ? 'PR updates' : 'Main CI'), status);
       if (!message) {
         const placeholder = el('div');
@@ -173,12 +169,7 @@
   }
   async function reviewSource(incident) {
     try {
-      if (!token) {
-        const r = await fetch('/api/launcher'); if (!r.ok) throw Error('Dashboard connection unavailable');
-        token = (await r.json()).token;
-      }
-      const r = await fetch('/api/maintenance/source?key=' + encodeURIComponent(incident.key),
-        {headers: {'X-Launch-Token': token}});
+      const r = await window.agentopsApi.authorizedFetch('/api/maintenance/source?key=' + encodeURIComponent(incident.key));
       const evidence = await r.json(); if (!r.ok) throw Error(evidence.error || 'Source evidence unavailable');
       const dialog = el('dialog', undefined, 'maintenance-source-dialog');
       dialog.setAttribute('aria-label', 'Review protected main source repair');
@@ -202,13 +193,25 @@
     try {
       const r = await fetch('/api/maintenance', {signal: AbortSignal.timeout(15000)});
       if (!r.ok) throw Error('Maintenance status unavailable');
-      data = await r.json(); render();
+      data = await r.json();
+      document.getElementById('main-ci-alert').hidden = !data.alert;
+      if (!root.hidden) render();
     } catch {
       message = 'Maintenance status unavailable. Saved operations are retained.';
       if (data) data = {...data, fresh: false, inventory: {...data.inventory, error: message}};
-      render(true);
+      if (!root.hidden) render(true);
     }
     finally { polling = false; }
+  }
+  let alertPolling = false;
+  async function pollAlert() {
+    if (alertPolling || !root.hidden || document.hidden) return;
+    alertPolling = true;
+    try {
+      const response = await fetch('/api/maintenance?summary=1', {signal: AbortSignal.timeout(15000)});
+      if (response.ok) document.getElementById('main-ci-alert').hidden = !(await response.json()).alert;
+    } catch { /* Keep the last alert until a successful status refresh. */ }
+    finally { alertPolling = false; }
   }
   document.getElementById('main-ci-open').onclick = () => window.agentopsSelectView('main-ci');
   document.addEventListener('agentops-view', event => {
@@ -216,5 +219,12 @@
     view = event.detail.view; render(true);
     poll().then(() => { if (view === 'updates' && data && !data.inventory?.fetched) post('refresh', {}); });
   });
-  render(true); poll(); setInterval(() => { if (!document.hidden) poll(); }, 5000);
+  document.addEventListener('agentops-refresh', () => { if (!root.hidden) poll(); });
+  document.addEventListener('visibilitychange', () => {
+    if (window.agentopsApi.shouldPoll(view) && !root.hidden) poll();
+    else pollAlert();
+  });
+  render(true); if (!root.hidden) poll(); else pollAlert();
+  setInterval(() => { if (!root.hidden && window.agentopsApi.shouldPoll(view)) poll(); }, 5000);
+  setInterval(pollAlert, 15000);
 })();

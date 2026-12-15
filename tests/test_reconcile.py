@@ -63,6 +63,46 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(report['queued'], [1])
         self.assertEqual(self.db.job(self.job)['attempt'], 1)
 
+    def test_worker_hold_is_retried_when_new_discussion_needs_reasoning(self):
+        result = self.db.job(self.job)['result']
+        result['outcome'] = 'held'
+        result['findings'] = [{'severity': 'important', 'description': 'Repair needed'}]
+        self.db.reclassify(self.job, 'needs_followup', result)
+        self.pr['discussion_hash'] = 'new-author-evidence'
+        report = reconcile_jobs(self.db, self.github, self.evidence, self.run, retry_changed=True)
+        self.assertEqual(report['queued'], [1])
+        self.assertEqual(self.db.job(self.job)['state'], 'queued')
+
+    def test_unchanged_worker_hold_is_preserved_without_repeated_sessions(self):
+        result = self.db.job(self.job)['result']
+        result['outcome'] = 'held'
+        result['findings'] = [{'severity': 'important', 'description': 'Repair needed'}]
+        self.db.reclassify(self.job, 'needs_followup', result)
+        report = reconcile_jobs(self.db, self.github, self.evidence, self.run, retry_changed=True)
+        self.assertEqual(report['queued'], [])
+        self.assertIn('Unresolved findings require follow-up', self.db.job(self.job)['result']['qualification_limits'])
+
+    def test_generic_readiness_cannot_clear_explicit_worker_hold(self):
+        for outcome in ('held', 'needs_followup'):
+            with self.subTest(outcome=outcome):
+                result = self.db.job(self.job)['result']
+                result.update(outcome=outcome, reviewed_checks_hash=self.pr['checks_hash'],
+                              qualification_limits=['Live behavior remains unverified'])
+                self.db.reclassify(self.job, 'needs_followup', result)
+                report = reconcile_jobs(self.db, self.github, self.evidence, self.run, retry_changed=True)
+                self.assertEqual(report['ready'], [])
+                self.assertEqual(report['queued'], [])
+                self.assertIn('Live behavior remains unverified', self.db.job(self.job)['result']['qualification_limits'])
+
+    def test_new_green_ci_on_worker_hold_queues_reasoning_instead_of_approval(self):
+        result = self.db.job(self.job)['result']
+        result.update(outcome='held', qualification_limits=['CI was not qualified'])
+        self.db.reclassify(self.job, 'needs_followup', result)
+        report = reconcile_jobs(self.db, self.github, self.evidence, self.run, retry_changed=True)
+        self.assertEqual(report['ready'], [])
+        self.assertEqual(report['queued'], [1])
+        self.assertEqual(self.db.job(self.job)['result']['review_task'], 'qualification')
+
     def test_unchanged_held_work_is_not_retried_without_new_evidence(self):
         self.pr['checks_hash'] = 'pending'
         self.pr['workflows'][0]['status'] = 'in_progress'

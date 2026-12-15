@@ -35,7 +35,7 @@ def reconcile_jobs(ledger, github, evidence, run_id=None, retry_changed=False, p
         result = job.get('result')
         if (job['repo'] != github.repo or job['stale'] or job['state'] not in
                 ('ready', 'reviewed', 'held', 'awaiting_ci', 'needs_followup') or not result or
-                result.get('outcome') not in ('ready', 'awaiting_ci')):
+                result.get('outcome') not in ('ready', 'awaiting_ci', 'held', 'needs_followup')):
             continue
         try:
             if job['number'] not in current_by_number:
@@ -70,8 +70,17 @@ def reconcile_jobs(ledger, github, evidence, run_id=None, retry_changed=False, p
             if refresh:
                 updated['ci_refresh'] = refresh
             limits = gate(original, current, job['main_sha'], main_sha, updated, notices)
+            worker_held = result['outcome'] in ('held', 'needs_followup')
+            qualification_changed = (worker_held and not limits and bool(refresh) and
+                                     original.get('checks_hash') != current.get('checks_hash'))
+            if worker_held:
+                # Mechanical evidence refresh cannot overturn the worker's verdict.
+                # New qualifying evidence queues reasoning instead of auto-approval.
+                limits = list(dict.fromkeys(limits + (result.get('qualification_limits') or
+                    ['The saved worker hold requires a fresh review to resolve.'])))
             reasoning_changed = (bool(revision_gate(original, current, job['main_sha'], main_sha)) or
                                  bool(new_notices) or
+                                 qualification_changed or
                                  bool(failure_evidence(current) - failure_evidence(original)))
             if not limits and not new_notices:
                 state = 'ready'
@@ -80,6 +89,8 @@ def reconcile_jobs(ledger, github, evidence, run_id=None, retry_changed=False, p
                 report['ready'].append(job['number'])
             elif reasoning_changed:
                 state = 'needs_followup'
+                if worker_held:
+                    updated['review_task'] = 'qualification'
                 if new_notices:
                     limits.append('New shared evidence requires review')
             else:

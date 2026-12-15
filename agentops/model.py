@@ -14,4 +14,4 @@ def digest(value):
 
 TERMINAL = frozenset({'held', 'ready', 'failed', 'cancelled', 'stale',
                       'interrupted', 'needs_followup', 'awaiting_ci', 'reviewed'})
-REVIEW_POLICY_VERSION = 2
+REVIEW_POLICY_VERSION = 3

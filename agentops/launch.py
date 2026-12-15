@@ -271,7 +271,8 @@ class Launcher:
             if job['state'] == 'queued':
                 report['resume_runs'].append(job['run_id'])
             elif (job['state'] in ('held', 'awaiting_ci', 'needs_followup')
-                    and (job.get('result') or {}).get('outcome') in ('ready', 'awaiting_ci')):
+                    and (job.get('result') or {}).get('outcome') in
+                        ('ready', 'awaiting_ci', 'held', 'needs_followup')):
                 selected.append(job)
         if not selected:
             return report

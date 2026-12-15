@@ -90,6 +90,7 @@ class MaintenanceService:
         inventory = {**inventory, 'prs': [{**r, 'last_update': latest.get(r['number'], {}).get('state')}
                                          for r in inventory.get('prs', [])]}
         incidents = self.store.list('incident')
+        repairs = {row['key']: row for row in self.store.list('repair')}
         def public(row):
             return {k: v for k, v in row.items() if k not in
                     ('checkout', 'prepared', 'handle', 'assignment', 'owner', 'approval_baseline', 'packet')}
@@ -104,7 +105,7 @@ class MaintenanceService:
                 'monitor': monitor, 'incidents': [public({**r, **({'repair_state': repair['state'],
                     **{k: repair[k] for k in ('candidate', 'source_manifest', 'protected_paths', 'summary',
                                               'validation', 'reason') if k in repair}}
-                    if (repair := self.store.get('repair', r['key'])) else {})}) for r in incidents],
+                if (repair := repairs.get(r['key'])) else {})}) for r in incidents],
                 'alert': settings['watch'] and not settings['autofix'] and bool(active)}
 
     def authorize_source(self, request):

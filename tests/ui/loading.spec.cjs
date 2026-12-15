@@ -1,5 +1,50 @@
 const {test, expect} = require('@playwright/test');
 
+test('review detail keeps snapshot metadata when optional session metadata is empty', async ({page}) => {
+  await page.addInitScript(() => localStorage.setItem('agentops-view', 'reviews'));
+  await page.route('**/api/job?*', route => route.fulfill({json: {pr: {}}}));
+  await page.goto('/');
+  await expect(page.locator('#queue .job').first()).toBeVisible();
+  await expect(page.locator('#detail')).toHaveAttribute('aria-busy', 'false');
+  await expect(page.locator('#detail')).toContainText('contributor');
+  await expect(page.locator('#detail')).toContainText('feature/test');
+});
+
+test('posted comments uses the complete count rather than the recent activity window', async ({page}) => {
+  await page.addInitScript(() => localStorage.setItem('agentops-view', 'reviews'));
+  await page.route('**/api/report*', async route => {
+    const response = await route.fetch();
+    const report = await response.json();
+    report.posted_comments = 12345;
+    report.actions = [];
+    await route.fulfill({json: report});
+  });
+  await page.goto('/');
+  await expect(page.locator('#metrics .metric').filter({hasText: 'Posted comments'})).toContainText('12,345');
+});
+
+test('a changed history revision refreshes open details without transferring history in the report', async ({page}) => {
+  let revision = 'first', detailRequests = 0;
+  await page.addInitScript(() => localStorage.setItem('agentops-view', 'reviews'));
+  await page.route('**/api/report*', async route => {
+    const report = await (await route.fetch()).json();
+    for (const job of report.jobs) job.detail_revision = revision;
+    await route.fulfill({json: report});
+  });
+  await page.route('**/api/job?*', async route => {
+    const detail = await (await route.fetch()).json();
+    const body = `Detail response ${++detailRequests}`;
+    detail.pr.body = body;
+    for (const session of detail.sessions || []) session.pr.body = body;
+    await route.fulfill({json: detail});
+  });
+  await page.goto('/');
+  await expect(page.locator('#detail')).toContainText('Detail response 1');
+  revision = 'second';
+  await page.evaluate(() => refresh());
+  await expect(page.locator('#detail')).toContainText('Detail response 2');
+});
+
 test('a slow full ledger finishes instead of replacing valid data with a timeout', async ({page}) => {
   await page.addInitScript(() => localStorage.setItem('agentops-view', 'reviews'));
   let delayed = false;

@@ -194,6 +194,19 @@ class WorkerTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 validate_result(bad, job)
 
+    def test_result_requires_only_the_fields_used_by_each_action(self):
+        value = result()
+        actions = [
+            {'kind': 'review', 'event': 'REQUEST_CHANGES', 'body': 'One issue remains.'},
+            {'kind': 'comment', 'body': 'Verified.'},
+            {'kind': 'push', 'candidate_sha': 'a' * 40},
+            {'kind': 'ci', 'workflow_id': 123},
+        ]
+        self.assertEqual(validate_result({**value, 'actions': actions}, value)['actions'], actions)
+        for kind, field in (('review', 'event'), ('push', 'candidate_sha'), ('ci', 'workflow_id')):
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, f'{field} missing'):
+                validate_result({**value, 'actions': [{'kind': kind, 'body': 'Review'}]}, value)
+
     def test_unknown_actions_and_unsubstantiated_readiness_are_rejected(self):
         value = result()
         for change in ({'actions': [{'kind': 'merge'}]}, {'outcome': 'ready'},

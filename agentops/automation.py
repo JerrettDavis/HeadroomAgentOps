@@ -23,6 +23,16 @@ def unpublished_revision(proof, head_sha, main_sha, source_main=None):
             (proof.get('publication') or {}).get('decision') != 'APPROVE')
 
 
+def latest_published_decision(jobs):
+    for job in sorted(jobs, key=lambda j: (j.get('created', 0), j.get('id', '')), reverse=True):
+        result = job.get('result') or {}
+        for field in ('determination_publication', 'publication'):
+            decision = (result.get(field) or {}).get('decision')
+            if decision in ('APPROVE', 'REQUEST_CHANGES'):
+                return decision, job['head_sha']
+    return None, None
+
+
 class AutoReview:
     def __init__(self, launcher):
         self.launcher = launcher
@@ -74,10 +84,16 @@ class AutoReview:
             self.save()
             return self.status()
 
-    def status(self):
+    def status(self, compact=False):
         with self.lock:
-            return {**{key: value for key, value in self.data.items() if key != 'seen'},
-                    'settings': dict(self.data['settings']), 'error': self.error}
+            omitted = {'seen', 'review_notes', 'attention'} if compact else {'seen'}
+            status = {**{key: value for key, value in self.data.items() if key not in omitted},
+                      'settings': dict(self.data['settings']), 'error': self.error}
+            if compact:
+                attention = self.data.get('attention', [])
+                reused = sum(item.get('state') == 'review_reused' for item in attention)
+                status['attention_counts'] = {'holds': len(attention) - reused, 'reused': reused}
+            return status
 
     def material_update(self, pr, prior, main_sha):
         """Persist scheduling notes, keeping the last actual analysis as baseline.
@@ -92,13 +108,37 @@ class AutoReview:
         cached = notes.get(str(pr['number']), {})
         if (all(pr.get(key) for key in ('base_sha', 'base_ref', 'head_repo', 'updated_at')) and
                 cached.get('inventory_identity') == inventory_identity and
-                cached.get('main_sha') == main_sha and cached.get('material') is False):
+                (cached.get('main_sha') == main_sha or cached.get('reason') == 'unchanged_reviewed_head')
+                and cached.get('material') is False):
             try:
                 recorded = evidence.get(cached['evidence']['sha256'])
                 if recorded == {key: value for key, value in cached.items() if key != 'evidence'}:
                     prior_proof = evidence.get(cached['prior_review']['sha256']) if cached.get('prior_review') else {}
-                    if not unpublished_revision(prior_proof, pr['head_sha'], main_sha):
-                        return cached
+                    same_main = cached.get('main_sha') == main_sha
+                    latest = {} if same_main else next((job for job in
+                        sorted(prior, key=lambda job: job.get('created', 0), reverse=True)
+                        if job.get('state') in ('ready', 'held', 'reviewed', 'awaiting_ci', 'needs_followup', 'stale')
+                        and (job.get('result') or {}).get('evidence_record')), {})
+                    can_rebind = (cached.get('reason') == 'unchanged_reviewed_head' and
+                        prior_proof.get('number') == pr['number'] and prior_proof.get('head_sha') == pr['head_sha'] and
+                        latest.get('id') == cached.get('source_job') and
+                        (latest.get('result') or {}).get('evidence_record') == cached.get('prior_review'))
+                    if ((same_main or can_rebind) and not unpublished_revision(
+                            prior_proof, pr['head_sha'], main_sha, latest.get('main_sha'))):
+                        if same_main:
+                            return cached
+                        previous = evidence.get(prior_proof['reviewed_pr_evidence']['sha256'])
+                        threads = self.launcher.github.review_threads(pr['number'], expected_head=pr['head_sha'])
+                        if threads != previous.get('threads', []):
+                            return {'material': True, 'reason': 'review_context_changed',
+                                    'source_job': latest['id']}
+                        # Identical source/discussion remains analysed when only upstream
+                        # main moves. This receipt never carries approval or qualification.
+                        rebound = {key: value for key, value in cached.items() if key != 'evidence'}
+                        rebound.update(main_sha=main_sha, inventory_identity=inventory_identity,
+                                       current_inventory=evidence.put(pr), recorded_at=time.time())
+                        notes[str(pr['number'])] = {**rebound, 'evidence': evidence.put(rebound)}
+                        return notes[str(pr['number'])]
             except (OSError, ValueError, KeyError, TypeError):
                 pass
         candidates = sorted(prior, key=lambda j: j.get('created', 0), reverse=True)
@@ -252,8 +292,12 @@ class AutoReview:
                 head = pr['head_sha']
                 event = old.get('pending') if old else None
                 prior = [j for j in jobs if j['number'] == pr['number']]
+                decision, reviewed_head = latest_published_decision(prior)
+                changes_followup = decision == 'REQUEST_CHANGES' and reviewed_head != head
                 target_review_required = False
-                required = pr.get('review_decision') == 'REVIEW_REQUIRED'
+                required = (pr.get('review_decision') == 'REVIEW_REQUIRED' or
+                            (pr.get('review_decision') != 'APPROVED' and
+                             pr.get('review_request_count', 0) > 0))
                 if self.data['initialized']:
                     if old is None:
                         event = 'new_prs'
@@ -263,6 +307,8 @@ class AutoReview:
                         event = 'updated_prs'
                 if required and not event:
                     event = 'updated_prs' if prior else 'new_prs'
+                if changes_followup and settings['updated_prs']:
+                    event = 'updated_prs'
                 current[key] = {'head': head, 'pending': event, 'updated_at': pr.get('updated_at'),
                                 'context_pending': context_update}
                 exact = [j for j in prior if j['head_sha'] == head]
@@ -282,18 +328,24 @@ class AutoReview:
                     analyses = [j for j in exact if not run_info(j).get('stopped')
                                 and j.get('state') not in ('queued', 'running', 'failed', 'cancelled', 'interrupted')
                                 and (j.get('result') or {}).get('outcome') in
-                                    ('ready', 'awaiting_ci', 'reviewed', 'needs_followup')]
+                                    ('ready', 'awaiting_ci', 'reviewed', 'held', 'needs_followup')]
                     source = max(analyses, key=lambda j: (j.get('created', 0), j.get('id', ''))) if analyses else None
+                    repair_followup = bool(source and required and
+                        pr['author'].lower() in ('dependabot', 'dependabot[bot]', 'app/dependabot') and
+                        source.get('main_sha') != snapshot['main_sha'] and
+                        (source.get('result') or {}).get('outcome') in ('held', 'needs_followup'))
                     if (source
                             and ((source.get('result') or {}).get('publication') or {}).get('decision') != 'APPROVE'
-                            and any(a.get('kind') == 'review' and a.get('event') == 'APPROVE'
-                                    for a in (source.get('result') or {}).get('actions', []))):
+                            and (repair_followup or any(a.get('kind') == 'review' and a.get('event') == 'APPROVE'
+                                    for a in (source.get('result') or {}).get('actions', [])))):
                         main_changed = source.get('main_sha') != snapshot['main_sha']
                         if main_changed and settings['updated_prs']:
                             target_review_required = True
                             event = 'updated_prs'
                             current[key]['pending'] = event
-                        reasons = (['Source review proposed approval, but main changed; '
+                        reasons = (['Dependabot preparation was held against an earlier main; '
+                                    'repair and qualification require a current-target review.'] if repair_followup else
+                                   ['Source review proposed approval, but main changed; '
                                     'current-target qualification is required before publication.'] if main_changed
                                    else (source['result'].get('qualification_limits') or
                                          ['Saved approval requires publication qualification.']))
@@ -337,14 +389,18 @@ class AutoReview:
                         continue
                 if (event and settings[event] and pr['author'].lower() not in excluded
                         and (not settings['non_draft_only'] or not pr.get('draft', True))):
-                    if prior and not target_review_required:
+                    if prior and not (target_review_required or changes_followup):
                         decision = self.material_update(pr, prior, snapshot['main_sha'])
                         if not decision['material']:
                             current[key]['pending'] = None
                             current[key]['context_pending'] = False
+                            source = next((j for j in prior if j.get('id') == decision['source_job']), {})
+                            reasons = ((source.get('result') or {}).get('qualification_limits') or
+                                       ['A qualified review decision is still required; source analysis was reused.'])
                             attention.append({'number': pr['number'], 'head_sha': head,
-                                              'state': 'review_reused',
-                                              'reasons': [decision['reason']],
+                                              'state': 'review_followup_required' if required else 'review_reused',
+                                              'reasons': reasons if required else [decision['reason']],
+                                              'reuse_reason': decision['reason'],
                                               'source_job': decision['source_job']})
                             continue
                     selected.append(pr['number'])

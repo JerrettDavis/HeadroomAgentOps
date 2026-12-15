@@ -122,7 +122,7 @@
   byId('view-priority').onclick = () => selectView('priority');
   byId('view-reviews').onclick = () => selectView('reviews');
   byId('view-benchmarks').onclick = () => selectView('benchmarks');
-  byId('refresh').addEventListener('click', refreshPriority);
+  document.addEventListener('agentops-refresh', refreshPriority);
   byId('auto').addEventListener('click', () => { lastRender = ''; render(); });
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && byId('auto').getAttribute('aria-pressed') === 'true') refreshPriority();

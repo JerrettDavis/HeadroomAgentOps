@@ -58,6 +58,37 @@ class LedgerTests(unittest.TestCase):
         self.assertIsNotNone(self.db.claim('one', 2))
         self.assertIsNone(self.db.claim('two', 2))
 
+    def test_preferred_queued_reviews_take_precedence_across_ready_runs(self):
+        contributor = self.enqueue(number=1)
+        maintainer = {'number': 2, 'head_sha': 'b' * 40, 'author': 'chopratejas'}
+        bot = {'number': 3, 'head_sha': 'c' * 40, 'author': 'Dependabot[bot]'}
+        snapshot = self.db.save_snapshot({**self.snapshot, 'prs': [maintainer, bot]})
+        preferred_run = self.db.create_run(snapshot, {'concurrency': 2})
+        maintainer_job = self.db.enqueue(preferred_run, maintainer, 'a' * 40)
+        bot_job = self.db.enqueue(preferred_run, bot, 'a' * 40)
+
+        self.assertEqual(self.db.claim('preferred', 2, preferred_run, ready_for=30)['id'],
+                         maintainer_job)
+        self.assertIsNone(self.db.claim('regular', 2, self.run, ready_for=30))
+        self.assertEqual(self.db.claim('preferred', 2, preferred_run, ready_for=30)['id'],
+                         bot_job)
+        self.db.finish(maintainer_job, 'preferred', 'reviewed', {})
+        self.assertEqual(self.db.claim('regular', 2, self.run, ready_for=30)['id'],
+                         contributor)
+
+    def test_withdrawn_priority_run_does_not_block_ready_contributor(self):
+        contributor = self.enqueue(number=1)
+        bot = {'number': 2, 'head_sha': 'c' * 40, 'author': 'dependabot'}
+        snapshot = self.db.save_snapshot({**self.snapshot, 'prs': [bot]})
+        preferred_run = self.db.create_run(snapshot, {'concurrency': 1})
+        self.db.enqueue(preferred_run, bot, 'a' * 40)
+        in_flight = self.enqueue(number=3)
+        self.assertEqual(self.db.claim('regular', 1, self.run)['id'], contributor)
+        self.assertIsNone(self.db.claim('preferred', 1, preferred_run, ready_for=30))
+        self.db.withdraw_dispatch('preferred', preferred_run)
+        self.db.finish(contributor, 'regular', 'reviewed', {})
+        self.assertEqual(self.db.claim('regular', 1, self.run, ready_for=30)['id'], in_flight)
+
     def test_finish_requires_owner_and_preserves_result(self):
         job = self.enqueue()
         self.db.claim('one', 2)

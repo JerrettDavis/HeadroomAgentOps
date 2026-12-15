@@ -2,7 +2,7 @@ const {test, expect} = require('@playwright/test');
 
 async function fixture(page, initial = []) {
   const state = {jobs: initial, posts: []};
-  await page.route('**/api/launcher', route => route.fulfill({json:{token:'benchmark-test-token'}}));
+  await page.route('**/api/launcher*', route => route.fulfill({json:{token:'benchmark-test-token'}}));
 await page.route('**/api/benchmarks/studio', route => route.fulfill({status:503,json:{error:'Studio disabled in legacy fixture.'}}));
 await page.route('**/api/benchmarks/measured', route => route.fulfill({status:503,json:{error:'Measured designer disabled in legacy fixture.'}}));
   await page.route('**/api/benchmark-files?**', route => route.fulfill({json:{directory:'/fixture',parent:'/',roots:[{name:'Home',path:'/fixture'}],entries:['/candidate.whl','/missing','/keep-this'].map(path => ({name:path.slice(1),path,directory:false})),kind:'wheel'}}));
