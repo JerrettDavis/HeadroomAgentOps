@@ -12,6 +12,23 @@ from agentops.cli import DEFAULTS
 
 
 class LaunchTests(unittest.TestCase):
+    def test_worker_held_outcomes_remain_eligible_for_evidence_refresh(self):
+        for outcome in ('held', 'needs_followup'):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as directory:
+                launcher, github = self.setup_launcher(directory)
+                snapshot = github.snapshot.return_value
+                snapshot['prs'][0]['draft'] = False
+                run = launcher.ledger.create_run(launcher.ledger.save_snapshot(snapshot),
+                    {**launcher.config, 'require_decision': True})
+                job = launcher.ledger.enqueue(run, snapshot['prs'][0], snapshot['main_sha'])
+                with launcher.ledger.connect() as db:
+                    db.execute('UPDATE jobs SET state=?,result=? WHERE id=?',
+                               ('needs_followup', json.dumps({'outcome': outcome}), job))
+                with patch('agentops.launch.reconcile_jobs', return_value={'errors': []}) as reconcile, patch('agentops.launch.requalify_inherited_review'):
+                    launcher.refresh_reviews(snapshot)
+                    self.assertEqual(reconcile.call_count, 1)
+                    self.assertEqual(reconcile.call_args.kwargs['job_ids'], {job})
+
     def test_resume_skips_live_coordinator_after_panel_loses_process_handles(self):
         from agentops.process import process_identity
         with tempfile.TemporaryDirectory() as directory:

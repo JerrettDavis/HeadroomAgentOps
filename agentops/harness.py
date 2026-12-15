@@ -90,7 +90,7 @@ RESULT_SCHEMA = {
                            'description': {'type': 'string'}, 'command': {'type': 'string'},
                            'status': {'type': 'string', 'enum': ['passed', 'failed', 'not_run']}}}},
         'actions': {'type': 'array', 'items': {'type': 'object', 'additionalProperties': False,
-            'required': ['kind', 'body', 'event', 'candidate_sha', 'workflow_id'],
+                    'required': ['kind'],
             'properties': {'kind': {'type': 'string', 'enum': ['comment', 'review', 'push', 'ci']},
                            'body': {'type': 'string'}, 'event': {'type': 'string'},
                            'candidate_sha': {'type': 'string'}, 'workflow_id': {'type': 'integer'}}}},
@@ -134,6 +134,16 @@ def _validate(value, schema, path='result'):
 
 def validate_result(value, job):
     _validate(value, RESULT_SCHEMA)
+    required_action_fields = {
+        'comment': ('body',),
+        'review': ('body', 'event'),
+        'push': ('candidate_sha',),
+        'ci': ('workflow_id',),
+    }
+    for index, action in enumerate(value['actions']):
+        for field in required_action_fields[action['kind']]:
+            if field not in action:
+                raise ValueError(f'result.actions[{index}].{field} missing')
     for key in ('session_id', 'number', 'head_sha', 'main_sha'):
         if value[key] != job[key]:
             raise ValueError(f'Result {key} does not match assigned job')

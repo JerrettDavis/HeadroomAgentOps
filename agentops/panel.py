@@ -6,7 +6,7 @@ import math
 import re
 import sqlite3
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -102,7 +102,7 @@ def usage_totals(jobs, attempts):
     return usage
 
 
-def report(path, run_id=None):
+def report(path, run_id=None, compact=False):
     """Never initialize/migrate the ledger, contact GitHub, or inspect auth files."""
     path = Path(path).resolve()
     db = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=5)
@@ -116,8 +116,10 @@ def report(path, run_id=None):
             raise KeyError('Unknown run')
         selected = run_id or 'all'
         all_view = selected == 'all'
+        inputs_query = 'SELECT r.id,r.config,s.data FROM runs r JOIN snapshots s ON s.id=r.snapshot_id'
         run_inputs = {r['id']: {'snapshot': decode(r['data']), 'config': decode(r['config'])}
-                      for r in db.execute('SELECT r.id,r.config,s.data FROM runs r JOIN snapshots s ON s.id=r.snapshot_id')}
+                      for r in db.execute(inputs_query if all_view else inputs_query + ' WHERE r.id=?',
+                                          () if all_view else (selected,))}
         if all_view:
             jobs = [dict(r) for r in db.execute('SELECT * FROM jobs ORDER BY created,id')]
             attempts = [dict(r) for r in db.execute('SELECT * FROM job_attempts')]
@@ -133,10 +135,23 @@ def report(path, run_id=None):
         db.close()
     now = time.time()
     usage = usage_totals(jobs, attempts)
+    attempts_by_job = defaultdict(list)
+    attempts_by_run = defaultdict(list)
+    jobs_by_run = defaultdict(list)
+    by_id = {j['id']: j for j in jobs}
+    for attempt in attempts:
+        attempts_by_job[attempt['job_id']].append(attempt)
+        attempts_by_run[by_id[attempt['job_id']]['run_id']].append(attempt)
+    for job in jobs:
+        jobs_by_run[job['run_id']].append(job)
     public_jobs = []
     prs = {identity: {p['number']: p for p in record['snapshot'].get('prs', [])}
            for identity, record in run_inputs.items()}
     run_created = {r['id']: r['created'] for r in runs}
+    latest_ids = {}
+    if compact and all_view:
+        for job in jobs:
+            latest_ids[(job['repo'], job['number'])] = job['id']
     for job in jobs:
         result = {} if job['state'] in ('running', 'queued') else decode(job['result'])
         public_jobs.append({key: job[key] for key in
@@ -144,6 +159,15 @@ def report(path, run_id=None):
         public_jobs[-1].update(summary=result.get('summary', result.get('reason', result.get('error', ''))),
                                result=result, heartbeat_age_seconds=round(now - job['heartbeat']) if job['heartbeat'] else None)
         pr = prs.get(job['run_id'], {}).get(job['number'], {})
+        if compact:
+            public_jobs[-1]['detail_revision'] = hashlib.sha256((job['result'] or '').encode()).hexdigest()
+            pr = {k: v for k, v in pr.items() if k in
+                  ('number', 'title', 'url', 'author', 'head_ref', 'base_ref', 'draft',
+                   'mergeable', 'merge_state', 'review_decision')}
+            public_jobs[-1]['result'] = {k: v for k, v in result.items() if k in
+                                         ('evidence_record', 'stopped_before_dispatch', 'reason')}
+            if 'evidence_record' in result:
+                public_jobs[-1]['result']['evidence_record'] = bool(result['evidence_record'])
         config = run_inputs[job['run_id']]['config']
         handle = decode(job['handle'])
         public_jobs[-1].update(pr=pr, run_created=run_created[job['run_id']],
@@ -157,13 +181,19 @@ def report(path, run_id=None):
              'session_id': decode(a['handle']).get('session_id'),
              'execution': decode(a['result']).get('execution', {}),
              'usage': normalize_usage(decode(a['result']).get('execution', {}).get('usage') or {})}
-            for a in attempts if a['job_id'] == job['id']]
-        observed = saved_pr(path.parent, handle.get('session_id'))
+            for a in attempts_by_job[job['id']]]
+        observed = (saved_pr(path.parent, handle.get('session_id'))
+                    if not compact or not all_view or latest_ids[(job['repo'], job['number'])] == job['id']
+                    else {})
         public_jobs[-1]['observed'] = {k: observed.get(k) for k in
                                      ('head_sha', 'checks', 'statuses', 'workflows', 'mergeable', 'merge_state', 'review_decision')}
         public_jobs[-1]['ci'] = check_status(observed) if observed.get('head_sha') == job['head_sha'] else 'unknown'
+        if compact:
+            public_jobs[-1]['observed'] = {k: observed.get(k) for k in
+                                          ('head_sha', 'mergeable', 'merge_state', 'review_decision')}
+            public_jobs[-1].pop('execution', None)
+            public_jobs[-1].pop('attempts', None)
     public_actions = []
-    by_id = {j['id']: j for j in jobs}
     for action in actions:
         data, receipt = decode(action['data']), decode(action['receipt'])
         if data.get('kind') not in ('comment', 'review'):
@@ -175,6 +205,15 @@ def report(path, run_id=None):
                                'state': action['state'], 'kind': data['kind'], 'body': data.get('body', ''),
                                'updated': action['updated'], 'url': receipt.get('html_url'),
                                'reasons': receipt.get('reasons', [])})
+    posted_comments = sum(a['state'] == 'sent' for a in public_actions)
+    if compact:
+        action_versions = defaultdict(list)
+        for action in public_actions:
+            action_versions[action['job_id']].append(action)
+        for job in public_jobs:
+            job['detail_revision'] = hashlib.sha256(json.dumps(
+                [job['detail_revision'], action_versions[job['id']]], sort_keys=True).encode()).hexdigest()
+        public_actions = public_actions[:6]
     job_count = len(public_jobs)
     if all_view:
         grouped = {}
@@ -185,16 +224,26 @@ def report(path, run_id=None):
             records.sort(key=lambda j: (j['created'], j['id']), reverse=True)
             latest = {**records[0], 'sessions': records,
                       'session_count': len({j['run_id'] for j in records})}
+            if compact:
+                latest['detail_revision'] = hashlib.sha256(''.join(
+                    record['detail_revision'] for record in records).encode()).hexdigest()
+                latest['has_prior_analysis'] = any(j['result'].get('evidence_record') for j in records)
+                latest['sessions'] = [{k: v for k, v in record.items() if k in
+                                       ('id', 'run_id', 'run_created', 'created', 'head_sha', 'state',
+                                        'attempt', 'session_id', 'result', 'agent', 'model', 'number',
+                                        'repo', 'heartbeat_age_seconds', 'started_at', 'usage', 'ci',
+                                        'main_sha', 'summary', 'stale', 'heartbeat')}
+                                      for record in records if record['id'] == latest['id'] or record['state'] == 'running']
             public_jobs.append(latest)
         public_jobs.sort(key=lambda j: (j['created'], j['id']), reverse=True)
     session_usage = [{'run_id': run['id'], 'created': run['created'], 'repo': run['repo'],
-                      'usage': usage_totals([j for j in jobs if j['run_id'] == run['id']],
-                          [a for a in attempts if by_id[a['job_id']]['run_id'] == run['id']])}
+                      'usage': usage_totals(jobs_by_run[run['id']], attempts_by_run[run['id']])}
                      for run in runs if all_view or run['id'] == selected]
     states = dict(Counter(j['state'] for j in public_jobs))
     return {'generated': now, 'collected_at': snapshot.get('collected_at'), 'runs': runs,
             'selected_run': selected, 'jobs': public_jobs, 'job_count': job_count,
-            'actions': public_actions, 'usage': usage, 'session_usage': session_usage,
+            'actions': public_actions, 'posted_comments': posted_comments,
+            'usage': usage, 'session_usage': session_usage,
             'active_prs': len({(j['repo'], j['number']) for j in jobs if j['state'] == 'running'}),
             'states': states, 'total': len(public_jobs),
             'finished': sum(j['state'] not in ('queued', 'running') for j in public_jobs),
@@ -243,9 +292,22 @@ def detail(path, job_id, diffs=False, all_sessions=False):
             'SELECT j.*,r.created AS run_created FROM jobs j JOIN runs r ON r.id=j.run_id '
             'WHERE j.repo=? AND j.number=? ORDER BY j.created DESC,j.id DESC',
             (job['repo'], job['number']))] if all_sessions else []
+        actions = []
+        for row in db.execute(
+                'SELECT a.*,j.run_id,j.head_sha,j.number,j.repo,r.created AS run_created '
+                'FROM actions a JOIN jobs j ON j.id=a.job_id JOIN runs r ON r.id=j.run_id '
+                'WHERE j.repo=? AND j.number=? AND (? OR j.run_id=?) ORDER BY a.updated DESC',
+                (job['repo'], job['number'], all_sessions, job['run_id'])):
+            data, receipt = decode(row['data']), decode(row['receipt'])
+            if data.get('kind') in ('comment', 'review'):
+                actions.append({**{k: row[k] for k in ('id', 'job_id', 'run_id', 'run_created',
+                                                     'head_sha', 'number', 'repo', 'state', 'updated')},
+                                'kind': data['kind'], 'body': data.get('body', ''),
+                                'url': receipt.get('html_url'), 'reasons': receipt.get('reasons', [])})
     finally:
         db.close()
     response = job_detail(path, job, diffs)
+    response['actions'] = actions
     if all_sessions:
         response['sessions'] = [dict(job_detail(path, record, diffs),
             job_id=record['id'], run_id=record['run_id'], run_created=record['run_created'],
@@ -257,7 +319,35 @@ def detail(path, job_id, diffs=False, all_sessions=False):
 def job_detail(path, job, diffs):
     pr = saved_pr(path.parent, decode(job['handle']).get('session_id'))
     result = {} if job['state'] in ('running', 'queued') else decode(job['result'])
-    response = {'pr': pr, 'result': result, 'files': pr.get('files', [])}
+    db = sqlite3.connect(Path(path).as_uri() + '?mode=ro', uri=True)
+    try:
+        db.row_factory = sqlite3.Row
+        attempts = [dict(row) for row in db.execute('SELECT * FROM job_attempts WHERE job_id=?', (job['id'],))]
+        config = decode(db.execute('SELECT config FROM runs WHERE id=?', (job['run_id'],)).fetchone()[0])
+        if not pr:
+            snapshot = decode(db.execute('SELECT s.data FROM runs r JOIN snapshots s ON s.id=r.snapshot_id '
+                                         'WHERE r.id=?', (job['run_id'],)).fetchone()[0])
+            pr = next((p for p in snapshot.get('prs', [])
+                       if p.get('number') == job['number'] and p.get('head_sha') == job['head_sha']), {})
+    finally:
+        db.close()
+    response = {'pr': pr, 'result': result, 'files': pr.get('files', []),
+                **{k: job[k] for k in ('id', 'run_id', 'run_created', 'head_sha', 'main_sha', 'state',
+                                     'stale', 'attempt', 'created', 'number', 'repo')},
+                'session_id': decode(job['handle']).get('session_id'),
+                'started_at': decode(job['handle']).get('started_at'),
+                'agent': config.get('harness'), 'model': config.get('model'),
+                'usage': normalize_usage(result.get('execution', {}).get('usage') or {}),
+                'ci': check_status(pr) if pr.get('head_sha') == job['head_sha'] else 'unknown',
+                'summary': result.get('summary', result.get('reason', result.get('error', ''))),
+                'observed': {k: pr.get(k) for k in ('head_sha', 'checks', 'statuses', 'workflows',
+                                                 'mergeable', 'merge_state', 'review_decision')},
+                'execution': result.get('execution', {}),
+                'attempts': [{'attempt': a['attempt'], 'state': a['state'], 'finished': a['finished'],
+                              'session_id': decode(a['handle']).get('session_id'),
+                              'execution': decode(a['result']).get('execution', {}),
+                              'usage': normalize_usage(decode(a['result']).get('execution', {}).get('usage') or {})}
+                             for a in attempts]}
     if diffs:
         # Compact model-facing evidence intentionally strips patches. The raw
         # artifact retains them without refetching a potentially newer PR head.
@@ -328,6 +418,7 @@ def make_server(path, host='127.0.0.1', port=8765, config=None, usage_reader=Non
         raise ValueError('The panel binds to loopback only')
     page = Path(__file__).with_name('panel.html')
     assets = {
+        '/ui/api.js': (page.parent / 'ui' / 'api.js', 'text/javascript; charset=utf-8'),
         '/ui/loading.js': (page.parent / 'ui' / 'loading.js', 'text/javascript; charset=utf-8'),
         '/ui/feedback.js': (page.parent / 'ui' / 'feedback.js', 'text/javascript; charset=utf-8'),
         '/ui/feedback.css': (page.parent / 'ui' / 'feedback.css', 'text/css; charset=utf-8'),
@@ -388,6 +479,42 @@ def make_server(path, host='127.0.0.1', port=8765, config=None, usage_reader=Non
     allowances = AllowanceMonitor(path, launcher.config, reader=usage_reader or read_usage,
                                   identity_reader=usage_identity_reader or authentication_fingerprint)
     token = secrets.token_urlsafe(32)
+
+    import gzip
+    from .panel_snapshot import ReportSnapshot
+
+    def compact_body(run_id=None):
+        return redact(json.dumps(report(path, run_id, compact=True), ensure_ascii=False,
+                                 separators=(',', ':'))).encode()
+
+    report_snapshot = None
+    full_report_holder = [None]
+    full_report_access = [0]
+    full_report_lock = threading.Lock()
+
+    def ledger_revision():
+        files = (Path(path), Path(str(path) + '-wal'))
+        revision = []
+        for file in files:
+            try:
+                stat = file.stat()
+                revision.append((stat.st_mtime_ns, stat.st_size))
+            except FileNotFoundError:
+                revision.append(None)
+        return tuple(revision)
+
+    def full_report_snapshot():
+        with full_report_lock:
+            if full_report_holder[0] is not None and time.monotonic() - full_report_access[0] > 30:
+                full_report_holder[0].close()
+                full_report_holder[0] = None
+            full_report_access[0] = time.monotonic()
+            if full_report_holder[0] is None:
+                full_report_holder[0] = ReportSnapshot(
+                    lambda: gzip.compress(redact(json.dumps(report(path), ensure_ascii=False)).encode(),
+                                          compresslevel=1), revision=ledger_revision,
+                    active=lambda: time.monotonic() - full_report_access[0] <= 30)
+            return full_report_holder[0]
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -503,23 +630,46 @@ def make_server(path, host='127.0.0.1', port=8765, config=None, usage_reader=Non
                 return
             url = urlsplit(self.path)
             status, content_type = 200, 'application/json; charset=utf-8'
+            compressed = False
+            cache_control, etag = 'no-store', None
+            encodings = {}
+            for item in self.headers.get('Accept-Encoding', '').split(','):
+                name, *parameters = item.strip().split(';')
+                quality = 1.0
+                for parameter in parameters:
+                    if parameter.strip().startswith('q='):
+                        try:
+                            quality = float(parameter.strip()[2:])
+                        except ValueError:
+                            quality = 0
+                encodings[name.lower()] = quality
+            accepts_gzip = encodings.get('gzip', encodings.get('*', 0)) > 0
             if url.path == '/':
                 body, content_type = page.read_bytes(), 'text/html; charset=utf-8'
             elif url.path in assets:
                 resource, content_type = assets[url.path]
                 body = resource.read_bytes()
+                cache_control = 'private, no-cache'
+                etag = 'W/"' + hashlib.sha256(body).hexdigest() + '"'
+                candidates = [value.strip().removeprefix('W/') for value in
+                              self.headers.get('If-None-Match', '').split(',')]
+                if etag.removeprefix('W/') in candidates or '*' in candidates:
+                    status, body = 304, b''
             elif url.path == '/api/launcher':
                 body = json.dumps({'token': token, 'repo': launcher.config['repo'],
                                    'harness': launcher.config['harness'],
                                    'model': launcher.config['model'],
                                    'concurrency': launcher.config['concurrency'],
                                    'publish': launcher.config['publish'],
-                                   'automation': automation.status(),
+                                   'automation': automation.status(compact=True) if parse_qs(url.query).get('compact') == ['1'] else automation.status(),
                                    'processes': launcher.status()}).encode()
             elif url.path == '/api/merge-priority':
                 body = redact(json.dumps(priority.status(), ensure_ascii=False)).encode()
             elif url.path == '/api/maintenance':
-                body = redact(json.dumps(maintenance.status(), ensure_ascii=False)).encode()
+                result = maintenance.status()
+                if parse_qs(url.query).get('summary') == ['1']:
+                    result = {k: result.get(k) for k in ('alert', 'settings', 'fresh')}
+                body = redact(json.dumps(result, ensure_ascii=False)).encode()
             elif url.path == '/api/maintenance/source':
                 if not secrets.compare_digest(self.headers.get('X-Launch-Token', ''), token):
                     status, body = 403, b'{"error":"Dashboard token required for source evidence."}'
@@ -581,7 +731,22 @@ def make_server(path, host='127.0.0.1', port=8765, config=None, usage_reader=Non
                     status, body = 503, b'{"error":"Provider allowance status unavailable. New reviews wait while enforcement is enabled."}'
             elif url.path == '/api/report':
                 try:
-                    body = redact(json.dumps(report(path, parse_qs(url.query).get('run', [None])[0]), ensure_ascii=False)).encode()
+                    query = parse_qs(url.query)
+                    run_id = query.get('run', [None])[0]
+                    if query.get('compact') == ['1']:
+                        if run_id in (None, 'all') and query.get('fresh') != ['1']:
+                            body = report_snapshot.get()
+                            compressed = True
+                        else:
+                            body = compact_body(run_id)
+                    elif run_id in (None, 'all') and query.get('fresh') != ['1']:
+                        body = full_report_snapshot().get()
+                        compressed = True
+                    else:
+                        body = redact(json.dumps(report(path, run_id), ensure_ascii=False)).encode()
+                    if compressed and not accepts_gzip:
+                        body = gzip.decompress(body)
+                        compressed = False
                 except KeyError:
                     status, body = 404, b'{"error":"Unknown run"}'
                 except (sqlite3.Error, ValueError, OSError):
@@ -596,10 +761,20 @@ def make_server(path, host='127.0.0.1', port=8765, config=None, usage_reader=Non
                     status, body = 503, b'{"error":"Saved PR evidence or candidate diff unavailable"}'
             else:
                 status, body = 404, b'{"error":"Not found"}'
+            if (not compressed and status != 304 and accepts_gzip and len(body) > 1024
+                    and url.path != '/api/launcher'):
+                body = gzip.compress(body, compresslevel=1)
+                compressed = True
             self.send_response(status)
             self.send_header('Content-Type', content_type)
-            self.send_header('Content-Length', str(len(body)))
-            self.send_header('Cache-Control', 'no-store')
+            if status != 304:
+                self.send_header('Content-Length', str(len(body)))
+            if compressed:
+                self.send_header('Content-Encoding', 'gzip')
+            self.send_header('Vary', 'Accept-Encoding')
+            self.send_header('Cache-Control', cache_control)
+            if etag:
+                self.send_header('ETag', etag)
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' https:; frame-ancestors 'none'; base-uri 'none'")
             self.end_headers()
@@ -609,15 +784,25 @@ def make_server(path, host='127.0.0.1', port=8765, config=None, usage_reader=Non
             pass
 
     # IPv4 is deliberate; localhost resolves to the same loopback listener.
+    class PanelServer(ThreadingHTTPServer):
+        def server_close(self):
+            if report_snapshot is not None:
+                report_snapshot.close()
+            if full_report_holder[0] is not None:
+                full_report_holder[0].close()
+            super().server_close()
+
     if host == '::1':
         import socket
-        class IPv6Server(ThreadingHTTPServer):
+        class IPv6Server(PanelServer):
             address_family = socket.AF_INET6
         server = IPv6Server((host, port), Handler)
     else:
-        server = ThreadingHTTPServer((host, port), Handler)
+        server = PanelServer((host, port), Handler)
     server.automation = automation
     server.maintenance = maintenance
+    report_snapshot = ReportSnapshot(lambda: gzip.compress(compact_body(), compresslevel=1),
+                                     revision=ledger_revision)
     return server
 
 

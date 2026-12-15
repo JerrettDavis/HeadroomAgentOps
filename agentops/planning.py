@@ -4,6 +4,8 @@ import json
 
 from .model import canonical
 
+PRIORITY_REVIEW_AUTHORS = ('chopratejas', 'dependabot', 'dependabot[bot]', 'app/dependabot')
+
 
 HOLDS = {3714: 'Missing lifecycle proof', 873: 'Missing live provider proof',
          949: 'Unresolved policy conflict'}
@@ -39,8 +41,7 @@ def review_evidence(pr):
 def plan(snapshot, prior, exclude_authors=()):
     def priority(pr):
         old = prior.get(pr['number'])
-        changed = not old or old.get('head_sha') != pr['head_sha']
-        if pr['author'].lower() == 'chopratejas' and changed:
+        if pr['author'].lower() in PRIORITY_REVIEW_AUTHORS:
             return 0
         if not old or pr.get('review_decision') == 'REVIEW_REQUIRED':
             return 1

@@ -62,6 +62,27 @@ class Agent:
 
 
 class MaintenanceServiceTests(unittest.TestCase):
+    def test_status_batches_repair_reads_and_preserves_public_incident_details(self):
+        from unittest.mock import patch
+        store = self.service.store
+        for n in range(12):
+            store.put('incident', str(n), {'state': 'resolved' if n == 0 else 'failed',
+                                          'checkout': 'private', 'summary': 'incident'})
+        store.put('repair', '1', {'state': 'source_held', 'candidate': 'candidate',
+                                 'summary': 'repair', 'validation': ['passed'],
+                                 'checkout': 'private repair', 'packet': 'private packet'})
+        expected = self.service.status()
+        with patch.object(store, 'get', wraps=store.get) as get:
+            actual = self.service.status()
+        self.assertEqual(actual, expected)
+        self.assertFalse(any(call.args[0] == 'repair' for call in get.call_args_list))
+        repaired = next(row for row in actual['incidents'] if row['key'] == '1')
+        self.assertEqual(repaired['repair_state'], 'source_held')
+        self.assertEqual(repaired['summary'], 'repair')
+        self.assertEqual(repaired['validation'], ['passed'])
+        self.assertNotIn('checkout', repaired)
+        self.assertNotIn('packet', repaired)
+
     def setUp(self):
         from agentops.maintenance_service import MaintenanceService
         self.tmp = tempfile.TemporaryDirectory()

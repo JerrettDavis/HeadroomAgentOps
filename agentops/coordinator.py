@@ -66,15 +66,18 @@ class Coordinator:
             reconciliation = reconcile_jobs(self.ledger, self.github, self.evidence, run_id,
                                             retry_changed=True, publisher=self.publisher)
             self.emit({'event': 'reconciled', **reconciliation})
+        dispatch_window = max(15, 3 * self.poll_seconds)
         while True:
             stopped = bool(self.ledger.get_run(run_id)['stopped'])
             if not stopped:
                 while len(active) < self.concurrency:
                     admission = self._admission(limits)
                     if not admission['allowed']:
+                        self.ledger.withdraw_dispatch(self.owner, run_id)
                         self.emit({'event': 'allowance_paused', 'reason': admission['reason']})
                         break
-                    job = self.ledger.claim(self.owner, self.concurrency, run_id)
+                    job = self.ledger.claim(self.owner, self.concurrency, run_id,
+                                            ready_for=dispatch_window)
                     if not job:
                         break
                     try:
@@ -166,7 +169,7 @@ class Coordinator:
             for identity, item in list(active.items()):
                 job, handle = item['job'], item['handle']
                 observation = self.worker.observe(handle)
-                self.ledger.heartbeat(identity, self.owner)
+                self.ledger.heartbeat(identity, self.owner, dispatch_for=dispatch_window)
                 notices = self.ledger.notices(job['repo'], job['number'])
                 self._deliver_notices(handle, notices)
                 # A completed worker may be recovered long after its owner died.

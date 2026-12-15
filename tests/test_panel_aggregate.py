@@ -80,6 +80,31 @@ class AggregatePanelTests(unittest.TestCase):
         with self.assertRaises(KeyError):
             report(self.path, 'unknown')
 
+    def test_compact_report_omits_bulk_evidence_and_preserves_accounting(self):
+        with self.ledger.connect() as db:
+            result = {'summary': 'review ready', 'evidence_record': {'sha256': 'abc'},
+                      'execution': {'usage': {'input_tokens': 200}},
+                      'evidence': [{'description': 'x' * 1000000}]}
+            db.execute('UPDATE jobs SET result=? WHERE id=?',
+                       (json.dumps(result), self.new_jobs[0]))
+        full = report(self.path)
+        compact = report(self.path, compact=True)
+        self.assertEqual(compact['usage'], full['usage'])
+        self.assertEqual(compact['session_usage'], full['session_usage'])
+        self.assertEqual(compact['states'], full['states'])
+        self.assertLess(len(json.dumps(compact)), 30000)
+        group = next(j for j in compact['jobs'] if j['id'] == self.new_jobs[0])
+        self.assertNotIn('files', group['pr'])
+        self.assertNotIn('body', group['pr'])
+        self.assertTrue(group['result']['evidence_record'])
+        self.assertEqual(group['session_count'], 2)
+        self.assertEqual(len(group['sessions']), 1)
+        self.assertEqual(len(detail(self.path, self.new_jobs[0], all_sessions=True)['sessions']), 2)
+        self.assertEqual({a['body'] for a in detail(self.path, self.new_jobs[0])['actions']}, {'New review'})
+        self.assertEqual({a['body'] for a in detail(self.path, self.new_jobs[0], all_sessions=True)['actions']},
+                         {'New review', 'Old review'})
+        self.assertEqual(detail(self.path, self.new_jobs[0])['result'], result)
+
     def test_grouped_detail_keeps_each_original_head_and_patch(self):
         data = detail(self.path, self.new_jobs[0], diffs=True, all_sessions=True)
         self.assertEqual(len(data['sessions']), 2)
@@ -89,6 +114,39 @@ class AggregatePanelTests(unittest.TestCase):
         self.assertEqual(by_run[self.old]['head_sha'], 'a' * 40)
         self.assertEqual(by_run[self.new]['head_sha'], 'c' * 40)
         self.assertNotIn(self.other, by_run)
+
+    def test_compact_activity_keeps_the_complete_publication_count(self):
+        with self.ledger.connect() as db:
+            for index in range(12):
+                db.execute('INSERT INTO actions VALUES(?,?,?,?,?,?)',
+                           (f'extra-{index}', self.new_jobs[0], json.dumps({'kind': 'comment', 'body': 'sent'}),
+                            'sent' if index < 6 else 'pending', '{}', 100 + index))
+        compact = report(self.path, compact=True)
+        self.assertEqual(len(compact['actions']), 6)
+        self.assertEqual(compact['posted_comments'], 8)
+        self.assertEqual(len(detail(self.path, self.new_jobs[0])['actions']), 13)
+
+    def test_undispatched_detail_keeps_pr_description_from_its_run_snapshot(self):
+        with self.ledger.connect() as db:
+            db.execute("UPDATE jobs SET state='queued',handle=NULL WHERE id=?", (self.new_jobs[0],))
+        saved = detail(self.path, self.new_jobs[0])
+        self.assertEqual(saved['pr']['title'], 'new PR 1')
+        self.assertEqual(saved['pr']['body'], 'new')
+        self.assertEqual(saved['pr']['head_sha'], 'c' * 40)
+
+    def test_compact_detail_revision_tracks_historical_results_and_publications(self):
+        def revision():
+            return next(j for j in report(self.path, compact=True)['jobs']
+                        if j['id'] == self.new_jobs[0])['detail_revision']
+        initial = revision()
+        with self.ledger.connect() as db:
+            db.execute('UPDATE jobs SET result=? WHERE id=?',
+                       (json.dumps({'summary': 'Corrected historical evidence'}), self.old_jobs[0]))
+        changed_result = revision()
+        self.assertNotEqual(initial, changed_result)
+        with self.ledger.connect() as db:
+            db.execute("UPDATE actions SET state='held' WHERE id='0'")
+        self.assertNotEqual(changed_result, revision())
 
     def test_empty_newest_run_does_not_hide_prior_prs(self):
         snapshot = self.ledger.save_snapshot({'repo': 'owner/repo', 'prs': []})

@@ -115,11 +115,8 @@
     busy = true; render();
     byId('stack-status').textContent = name === 'prepare' ? 'Checking source PRs and preparing stack…' : 'Checking current evidence…';
     try {
-      const launcherResponse = await fetch('/api/launcher', {signal: AbortSignal.timeout(15000)});
-      if (!launcherResponse.ok) throw Error('Panel authorization unavailable');
-      const launcher = await launcherResponse.json();
-      const response = await fetch('/api/stacks/' + name, {method: 'POST',
-        headers: {'Content-Type': 'application/json', 'X-Launch-Token': launcher.token},
+      const response = await window.agentopsApi.authorizedFetch('/api/stacks/' + name, {method: 'POST',
+        headers: {'Content-Type': 'application/json'},
         body: JSON.stringify(payload), signal: AbortSignal.timeout(180000)});
       const result = await response.json();
       if (!response.ok) throw Error(result.error || 'Stack action failed');
@@ -130,12 +127,14 @@
     } finally { busy = false; await refresh(); render(); }
   }
   byId('stack-prepare').onclick = () => action('prepare', {numbers: [...selected].sort((a,b) => a-b)});
-  byId('refresh').addEventListener('click', refresh);
+  document.addEventListener('agentops-refresh', () => { if (!byId('priority-view').hidden) refresh(); });
+  document.addEventListener('agentops-view', event => { if (event.detail.view === 'priority') refresh(); });
+  document.addEventListener('visibilitychange', () => { if (window.agentopsApi.shouldPoll('priority')) refresh(); });
   setInterval(() => {
     for (const record of snapshot.stacks || []) {
       if (record.fresh && Date.now()/1000 - record.verified_at >= 180) { record.fresh = false; render(); }
     }
     if (!document.hidden && !byId('priority-view').hidden && byId('auto').getAttribute('aria-pressed') === 'true') refresh();
   }, 5000);
-  refresh(); selection();
+  if (window.agentopsApi.isView('priority')) refresh(); selection();
 })();

@@ -289,10 +289,7 @@ let pickerInput, pickerKind, pickerParent, pickerDirectory, pickerBusy = false;
     pickerStatus.textContent = 'Loading folder...';
     picker.querySelector('.benchmark-picker-entries').replaceChildren();
     try {
-      const auth = await fetch('/api/launcher');
-      if (!auth.ok) throw Error('Could not open the file browser. Refresh and try again.');
-      const token = await auth.json();
-      const response = await fetch(`/api/benchmark-files?path=${encodeURIComponent(path)}&kind=${encodeURIComponent(pickerKind)}`,{headers:{'X-Launch-Token':token.token || token.launch_token || ''}});
+      const response = await window.agentopsApi.authorizedFetch(`/api/benchmark-files?path=${encodeURIComponent(path)}&kind=${encodeURIComponent(pickerKind)}`);
       const data = await response.json();
       if (!response.ok) throw Error(data.error || 'Could not read this folder.');
       pickerParent = data.parent;
@@ -318,18 +315,16 @@ let pickerInput, pickerKind, pickerParent, pickerDirectory, pickerBusy = false;
   });
   async function request(url, payload) {
     const options = payload ? {method:'POST', headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)} : {};
-    if (payload) {
-      const auth = await fetch('/api/launcher');
-      if (!auth.ok) throw Error('Could not obtain permission to submit a benchmark. Refresh and try again.');
-      const data = await auth.json();
-      options.headers['X-Launch-Token'] = data.token || data.launch_token || '';
-    }
-    const response = await fetch(url, options);
+    const response = await (payload ? window.agentopsApi.authorizedFetch(url, options) : fetch(url, options));
     let data; try { data = await response.json(); } catch { throw Error(`Benchmark service returned ${response.status}.`); }
     if (!response.ok) throw Error(data.error || `Benchmark request failed (${response.status}).`);
     return data;
   }
+  let renderedJobs;
   function renderJobs() {
+    const signature = JSON.stringify(jobs);
+    if (signature === renderedJobs) return;
+    renderedJobs = signature;
     root.querySelector('#benchmark-jobs').innerHTML = jobs.length ? jobs.map(job => {
       const decision = job.decision;
       const metricEntries = decision ? Object.entries(decision).flatMap(([key,value]) => key === 'simulated_decision' && value && typeof value === 'object' ? Object.entries(value).map(([name,metric]) => [`simulated ${name}`,metric]) : [[key,value]]) : [];
@@ -342,13 +337,14 @@ let pickerInput, pickerKind, pickerParent, pickerDirectory, pickerBusy = false;
     root.querySelectorAll('[data-job-options]').forEach(select => {
       const selected = select.value;
       const first = select.options[0].outerHTML;
-      select.innerHTML = first + jobs.filter(job => job.action === select.dataset.jobOptions && job.state === 'completed').map(job => `<option value="${esc(job.id)}">${esc(job.id)}</option>`).join('');
+      const markup = first + jobs.filter(job => job.action === select.dataset.jobOptions && job.state === 'completed').map(job => `<option value="${esc(job.id)}">${esc(job.id)}</option>`).join('');
+      if (select.dataset.markup !== markup) { select.innerHTML = markup; select.dataset.markup = markup; }
       if ([...select.options].some(option => option.value === selected)) select.value = selected;
     });
     updateGuideStatus();
   }
   async function refresh() {
-    if (loading) return;
+    if (loading || !visible || document.hidden) return;
     loading = true;
     status.textContent = initialized ? 'Refreshing saved jobs… Previous results remain visible.' : 'Loading saved benchmark jobs…';
     if (!initialized) root.querySelector('#benchmark-jobs').innerHTML = window.agentopsLoading.skeleton('Loading saved benchmark jobs…', 3);
@@ -362,7 +358,7 @@ let pickerInput, pickerKind, pickerParent, pickerDirectory, pickerBusy = false;
       renderJobs();
       status.textContent = data.active ? 'Benchmark jobs are active. Status updates automatically.' : 'Saved benchmark jobs are up to date.';
       status.classList.remove('error');
-    } catch (error) { status.textContent = error.message; status.classList.add('error'); root.querySelector('#benchmark-jobs').textContent = 'Saved results could not be verified. Refresh jobs to try again.'; }
+    } catch (error) { renderedJobs = undefined; status.textContent = error.message; status.classList.add('error'); root.querySelector('#benchmark-jobs').textContent = 'Saved results could not be verified. Refresh jobs to try again.'; }
     finally { loading = false; }
   }
   root.addEventListener('change', event => {
@@ -415,6 +411,8 @@ pickerKind = button.dataset.kind;
     catch (error) { status.textContent = error.message; status.classList.add('error'); window.agentopsFeedback.notify(error.message, 'error'); }
     finally { button.disabled = false; window.agentopsFeedback.busy(button, false); }
   });
+  document.addEventListener('agentops-refresh', () => { if(visible) refresh(); });
+  document.addEventListener('visibilitychange', () => { if(visible && window.agentopsApi.shouldPoll('benchmarks')) refresh(); });
   document.addEventListener('agentops-view', event => { visible = event.detail?.view === 'benchmarks'; if (visible) refresh(); });
 document.addEventListener('agentops-source-ready', event => {
 const source=event.detail;
@@ -428,5 +426,5 @@ inspect.querySelector('button[type="submit"]').focus({preventScroll:true});
 });
   visible = !root.hidden;
   if (visible) refresh();
-  setInterval(() => { if (visible && !document.hidden) refresh(); }, 2500);
+  setInterval(() => { if (visible && window.agentopsApi.shouldPoll('benchmarks')) refresh(); }, 2500);
 })();

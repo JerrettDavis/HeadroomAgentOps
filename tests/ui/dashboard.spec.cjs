@@ -5,7 +5,7 @@ test('automatic review status distinguishes reused analysis from unresolved hold
   info.automation.settings.new_prs=true;
   info.automation.attention=[{state:'held'},{state:'target_qualification_required'},
     {state:'publication_qualification_required'},{state:'review_reused'},{state:'review_reused'}];
-  await page.route('**/api/launcher', route=>route.fulfill({json:info}));
+  await page.route('**/api/launcher*', route=>route.fulfill({json:info}));
   await page.reload();
   await expect(page.locator('#autostatus')).toContainText('3 unresolved holds');
   await expect(page.locator('#autostatus')).toContainText('2 reused');

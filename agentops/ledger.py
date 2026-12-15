@@ -8,6 +8,7 @@ import uuid
 from pathlib import Path
 
 from .model import TERMINAL, canonical, digest
+from .planning import PRIORITY_REVIEW_AUTHORS
 
 
 SCHEMA = '''
@@ -25,6 +26,8 @@ CREATE TABLE IF NOT EXISTS jobs (
  UNIQUE(run_id,number,head_sha,main_sha));
 CREATE INDEX IF NOT EXISTS job_claim ON jobs(state,created);
 CREATE INDEX IF NOT EXISTS job_revision ON jobs(repo,number,head_sha,main_sha);
+CREATE TABLE IF NOT EXISTS dispatch_ready (
+    run_id TEXT PRIMARY KEY REFERENCES runs(id), owner TEXT NOT NULL, expires REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS notices (
  id TEXT PRIMARY KEY, repo TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL,
@@ -122,10 +125,21 @@ class Ledger:
                               'AND head_sha=? AND main_sha=?',
                               (run_id, pr['number'], pr['head_sha'], main_sha)).fetchone()[0]
 
-    def claim(self, owner, limit, run_id=None):
+    def withdraw_dispatch(self, owner, run_id):
+        with self.connect() as db:
+            db.execute('DELETE FROM dispatch_ready WHERE run_id=? AND owner=?', (run_id, owner))
+
+    def claim(self, owner, limit, run_id=None, *, ready_for=None):
+        """Claim eligible work, yielding to higher-priority runs ready to dispatch."""
         if not 1 <= limit <= 4:
             raise ValueError('Concurrency must be between 1 and 4')
         with self.connect(immediate=True) as db:
+            now = time.time()
+            if ready_for is not None:
+                db.execute('DELETE FROM dispatch_ready WHERE expires<=?', (now,))
+                db.execute('INSERT INTO dispatch_ready VALUES(?,?,?) '
+                           'ON CONFLICT(run_id) DO UPDATE SET owner=excluded.owner, expires=excluded.expires',
+                           (run_id, owner, now + ready_for))
             current = db.execute("SELECT value FROM settings WHERE key='capacity'").fetchone()
             # The smallest declared cap wins while any work is live.
             active = db.execute("SELECT count(*) FROM jobs WHERE state='running'").fetchone()[0]
@@ -133,17 +147,32 @@ class Ledger:
             db.execute("INSERT OR REPLACE INTO settings VALUES('capacity',?)", (str(capacity),))
             if active >= capacity:
                 return None
-            query = '''SELECT j.* FROM jobs j JOIN runs r ON r.id=j.run_id
+            authors = ','.join('?' for _ in PRIORITY_REVIEW_AUTHORS)
+            query = f'''SELECT j.*, EXISTS (
+                SELECT 1 FROM json_each(s.data, '$.prs') pr
+                WHERE json_extract(pr.value, '$.number')=j.number
+                  AND json_extract(pr.value, '$.head_sha')=j.head_sha
+                  AND lower(json_extract(pr.value, '$.author')) IN ({authors})
+                ) AS preferred
+                FROM jobs j JOIN runs r ON r.id=j.run_id
+                JOIN snapshots s ON s.id=r.snapshot_id
                 WHERE j.state='queued' AND j.stale=0 AND r.stopped=0
                 AND NOT EXISTS (SELECT 1 FROM jobs live WHERE live.state='running'
                     AND live.repo=j.repo AND live.number=j.number
                     AND live.head_sha=j.head_sha AND live.main_sha=j.main_sha)'''
-            args = ()
+            args = PRIORITY_REVIEW_AUTHORS
+            order = ' ORDER BY preferred DESC,j.created,j.id LIMIT 1'
             if run_id:
-                query += ' AND j.run_id=?'
-                args = (run_id,)
-            row = db.execute(query + ' ORDER BY j.created,j.id LIMIT 1', args).fetchone()
-            if not row:
+                if ready_for is None:
+                    query += ' AND j.run_id=?'
+                    args += (run_id,)
+                else:
+                    query += (' AND (j.run_id=? OR j.run_id IN '
+                              '(SELECT run_id FROM dispatch_ready WHERE expires>?))')
+                    args += (run_id, now, run_id)
+                    order = ' ORDER BY preferred DESC,(j.run_id=?) DESC,j.created,j.id LIMIT 1'
+            row = db.execute(query + order, args).fetchone()
+            if not row or (run_id and row['run_id'] != run_id):
                 return None
             db.execute("UPDATE jobs SET state='running',owner=?,attempt=attempt+1,"
                        'heartbeat=?,handle=NULL WHERE id=?', (owner, time.time(), row['id']))
@@ -241,10 +270,15 @@ class Ledger:
             if count != 1:
                 raise ValueError('Job is not owned and running')
 
-    def heartbeat(self, identity, owner):
+    def heartbeat(self, identity, owner, *, dispatch_for=None):
         with self.connect() as db:
-            db.execute("UPDATE jobs SET heartbeat=? WHERE id=? AND owner=? AND state='running'",
-                       (time.time(), identity, owner))
+            now = time.time()
+            updated = db.execute("UPDATE jobs SET heartbeat=? WHERE id=? AND owner=? AND state='running'",
+                                 (now, identity, owner))
+            if dispatch_for is not None and updated.rowcount:
+                db.execute('UPDATE dispatch_ready SET expires=? WHERE owner=? '
+                           'AND run_id=(SELECT run_id FROM jobs WHERE id=?)',
+                           (now + dispatch_for, owner, identity))
 
     def finish(self, identity, owner, state, result):
         if state not in TERMINAL:

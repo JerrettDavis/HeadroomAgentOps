@@ -287,15 +287,28 @@ def codex_command():
     node = shutil.which('node')
     shim = shutil.which('codex')
     roots = [Path(p).resolve().parent for p in (node, shim) if p]
+    # A broker shim and the selected Node runtime can both live away from the
+    # official package. Check the remaining explicit PATH install roots too.
+    roots.extend(Path(p.strip('"')) for p in os.environ.get('PATH', '').split(os.pathsep)
+                 if p and Path(p.strip('"')).is_absolute())
     arch = 'arm64' if platform.machine().lower() in ('arm64', 'aarch64') else 'x64'
     triple = 'aarch64' if arch == 'arm64' else 'x86_64'
+    seen = set()
     for root in roots:
-        package = root / 'node_modules/@openai/codex'
-        binary = package / f'node_modules/@openai/codex-win32-{arch}/vendor/{triple}-pc-windows-msvc/bin/codex.exe'
-        if binary.is_file():
-            return [str(binary), 'app-server', '--listen', 'stdio://']
-        if node and (package / 'bin/codex.js').is_file():
-            return [node, str(package / 'bin/codex.js'), 'app-server', '--listen', 'stdio://']
+        identity = os.path.normcase(str(root))
+        if identity in seen:
+            continue
+        seen.add(identity)
+        packages = [root / 'node_modules/@openai/codex']
+        if root.name.lower() == '.bin':
+            # Local npm shims live inside node_modules/.bin, alongside @openai.
+            packages.insert(0, root.parent / '@openai/codex')
+        for package in packages:
+            binary = package / f'node_modules/@openai/codex-win32-{arch}/vendor/{triple}-pc-windows-msvc/bin/codex.exe'
+            if binary.is_file():
+                return [str(binary), 'app-server', '--listen', 'stdio://']
+            if node and (package / 'bin/codex.js').is_file():
+                return [node, str(package / 'bin/codex.js'), 'app-server', '--listen', 'stdio://']
     raise ValueError('Install the Codex CLI to read subscription allowance')
 
 

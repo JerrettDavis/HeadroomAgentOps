@@ -16,10 +16,7 @@
   section.append(prepared);
   let initialized = false, page = 1, timer, controller, generation = 0, selection, preparing = false, watching = false;
   async function request(path, data, signal) {
-    const auth = await fetch('/api/launcher',{signal});
-    if (!auth.ok) throw Error('Dashboard authentication unavailable. Refresh and try again.');
-    const token = await auth.json();
-    const response = await fetch(path,{signal,method:data ? 'POST':'GET',headers:{'Content-Type':'application/json','X-Launch-Token':token.token || token.launch_token || ''},...(data ? {body:JSON.stringify(data)} : {})});
+    const response = await window.agentopsApi.authorizedFetch(path,{signal,method:data ? 'POST':'GET',headers:{'Content-Type':'application/json'},...(data ? {body:JSON.stringify(data)} : {})});
     const value = await response.json();
     if (!response.ok) throw Error(value.error || 'Source search unavailable. Check repository access and GitHub authentication.');
     return value;
@@ -57,7 +54,8 @@
     } catch(error) { if(error.name!=='AbortError' && version===generation) selected.textContent=error.message; }
   }
   section.addEventListener('toggle', async()=>{
-    if (!section.open || initialized) return;
+    if (!section.open) return;
+    if (initialized) { await refreshPrepared(); return; }
     try { const state=await request('/api/benchmarks/studio'); input('repository').value=state.default_repository || ''; initialized=true; await refreshPrepared(); }
     catch(error) { status.textContent=error.message; }
   });
@@ -110,12 +108,15 @@
     } catch(error){status.textContent=error.message;}
     finally{preparing=false;}
   }
+  let renderedPrepared;
   async function refreshPrepared() {
-    if(watching)return;
+    if(watching || !section.open || document.hidden || !window.agentopsApi.isView('benchmarks'))return;
     watching=true;
     try{
       const state=await request('/api/benchmarks/studio');
       const jobs=state.sources || [];
+      const signature=JSON.stringify(jobs);
+      if(signature!==renderedPrepared){
       const cards=jobs.map(job=>{
         const action=job.state==='completed'
           ? `<button type="button" data-use-source="${esc(job.id)}">Use prepared wheel ${esc(job.id.slice(0,8))}</button>`
@@ -123,9 +124,14 @@
         return `<article class="studio-source-artifact"><strong>${esc(job.label || job.id.slice(0,8))}</strong><span>${esc(job.state)}${job.progress ? " · "+esc(job.progress) : ""}</span>${action}</article>`;
       }).join('');
       prepared.innerHTML=jobs.length?`<h4>Prepared sources</h4>${cards}`:'';
+      renderedPrepared=signature;
+      }
       section.querySelectorAll('[data-prepare-artifact],[data-build-source],[data-prefer-source]').forEach(b=>b.disabled=Boolean(state.active || preparing || b.hasAttribute('data-expired')));
     }catch(error){status.textContent=error.message;}
     finally{watching=false;}
   }
-  setInterval(()=>{if(section.open&&!document.hidden)refreshPrepared();},2500);
+  document.addEventListener('agentops-view', () => { if(section.open && window.agentopsApi.isView('benchmarks')) refreshPrepared(); });
+  document.addEventListener('agentops-refresh', () => refreshPrepared());
+  document.addEventListener('visibilitychange', () => { if(window.agentopsApi.shouldPoll('benchmarks')) refreshPrepared(); });
+  setInterval(()=>{if(section.open&&window.agentopsApi.shouldPoll('benchmarks'))refreshPrepared();},2500);
 })();
