@@ -90,10 +90,6 @@ def _guard(root):
         if os.name == "nt":
             import msvcrt
 
-            if not handle.read(1):
-                handle.write(b"0")
-                handle.flush()
-            handle.seek(0)
             msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
         else:
             import fcntl

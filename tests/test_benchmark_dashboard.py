@@ -1,8 +1,42 @@
 import json
+import subprocess
+import sys
 import time
 from pathlib import Path
 
 import pytest
+
+
+def test_guard_waits_for_another_process(tmp_path):
+    from agentops.benchmark_service import _guard
+
+    code = """
+import sys
+from pathlib import Path
+from agentops.benchmark_service import _guard
+print("ready", flush=True)
+with _guard(Path(sys.argv[1])):
+    print("acquired", flush=True)
+"""
+    process = None
+    try:
+        with _guard(tmp_path):
+            process = subprocess.Popen(
+                [sys.executable, "-c", code, str(tmp_path)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            assert process.stdout.readline().strip() == "ready"
+            with pytest.raises(subprocess.TimeoutExpired):
+                process.wait(timeout=0.5)
+        stdout, stderr = process.communicate(timeout=15)
+        assert process.returncode == 0, stderr
+        assert "acquired" in stdout
+    finally:
+        if process is not None and process.poll() is None:
+            process.kill()
+            process.wait()
 
 
 def service(tmp_path):
