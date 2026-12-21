@@ -9,6 +9,8 @@ name: Bot auto-merge
     - labeled
     - edited
   workflow_dispatch: {}
+  schedule:
+  - cron: '*/20 * * * *'
   workflow_run:
     workflows:
     - CI
@@ -121,4 +123,40 @@ jobs:
               await github.rest.pulls.merge({owner, repo, pull_number, sha: ref, merge_method: method});
             }
             core.info(`PR #${pull_number}: normal bot automerge requested for ${ref}`);
+          }
+  verify-bot-merge:
+    if: github.event_name != 'pull_request_target' && github.repository_owner == 'JerrettDavis'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+    steps:
+    - name: Dispatch missing default-branch verification
+      uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd
+      with:
+        script: |
+          const {owner, repo} = context.repo;
+          const repository = (await github.rest.repos.get({owner, repo})).data;
+          const branch = (await github.rest.repos.getBranch({
+            owner, repo, branch: repository.default_branch
+          })).data;
+          const sha = branch.commit.sha;
+          const prs = await github.paginate(github.rest.repos.listPullRequestsAssociatedWithCommit,
+            {owner, repo, commit_sha: sha, per_page: 100});
+          if (!prs.some(pr => pr.merged_at && pr.merge_commit_sha === sha &&
+              pr.user.type === 'Bot')) return;
+          const runs = await github.paginate(github.rest.actions.listWorkflowRunsForRepo,
+            {owner, repo, head_sha: sha, per_page: 100});
+          for (const [path, workflow_id] of [
+            ['.github/workflows/ci.yml', 'ci.yml'],
+            ['.github/workflows/security.yml', 'security.yml']
+          ]) {
+            if (runs.some(run => run.head_sha === sha &&
+                run.path.split('@')[0] === path &&
+                ['push', 'workflow_dispatch'].includes(run.event))) continue;
+            await github.rest.actions.createWorkflowDispatch({
+              owner, repo, workflow_id, ref: repository.default_branch
+            });
+            core.info(`Dispatched ${workflow_id} for ${sha}`);
           }
