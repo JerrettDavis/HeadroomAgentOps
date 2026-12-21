@@ -257,7 +257,15 @@ def test_stale_slot_reclamation_serializes_concurrent_instances(tmp_path, monkey
         "format": "inspect",
     }
     finished = terminal(s, s.submit(request))
-    s.slot.write_text(finished["id"])
+    deadline = time.monotonic() + 10
+    while True:
+        with module._guard(s.root):
+            if not s.slot.exists():
+                s.slot.write_text(finished["id"])
+                break
+        if time.monotonic() >= deadline:
+            pytest.fail("supervisor did not release its slot")
+        time.sleep(0.05)
     monkeypatch.setattr(module.subprocess, "Popen", lambda *a, **k: None)
     barrier = threading.Barrier(8)
 
