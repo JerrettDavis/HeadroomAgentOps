@@ -5,6 +5,6 @@
   "dependencies": {
     "@anthropic-ai/claude-code": "2.1.347",
     "@github/copilot": "1.0.126",
-    "@openai/codex": "0.177.4"
+    "@openai/codex": "0.179.0"
   }
 }
