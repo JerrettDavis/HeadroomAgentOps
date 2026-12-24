@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "dependencies": {
-    "@anthropic-ai/claude-code": "2.1.347",
+    "@anthropic-ai/claude-code": "2.1.354",
     "@github/copilot": "1.0.126",
     "@openai/codex": "0.177.4"
   }
